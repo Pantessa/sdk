@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.0
+
+- **New entry point `pantessa/checkout` — take a USDC payment on your own site,
+  paid straight to you.** Pantessa Checkout has the shape of a hosted card
+  checkout: your server makes an order with its secret key, the buyer pays on
+  the hosted pay page (one USDC signature on Base, to your payout address),
+  and a signed webhook tells you it was paid.
+  - `createCheckout({ apiKey })` with `orders.create`, `orders.retrieve` and
+    `orders.list`. `USD` or `EUR` amounts; a euro order is converted at the ECB
+    daily reference rate when it is made and held until it expires.
+  - `verifyWebhook(rawBody, signatureHeader, secret)` checks
+    `X-Pantessa-Signature: t=<seconds>,v1=<hmac>` (HMAC-SHA256 over
+    `"<t>.<body>"`, five-minute tolerance) and returns the typed
+    `checkout.order.paid` event.
+  - There is no field for a receiving address: an order is always paid to the
+    payout address set while signed in on the dashboard, so a leaked API key
+    cannot redirect a payment.
+  - No dependencies and no facilitator: plain `fetch` and Web Crypto, so it
+    runs on Node 18+, edge runtimes and workers. Typed `CheckoutError`s
+    throughout.
+
 ## 1.1.0
 
 - **New entry point `pantessa/desk` — hand it a signer and it gets done.**

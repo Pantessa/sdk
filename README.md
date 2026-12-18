@@ -373,6 +373,36 @@ x402 is a natural fit for agent tooling — drop `withPayment` in front of any M
 
 ---
 
+## Take a USDC payment on your site
+
+`pantessa/checkout` is a hosted checkout for USDC on Base. Your server makes an
+order, the buyer pays on Pantessa's pay page with one signature, and the money
+goes **straight to your payout address** (set once, signed in, on
+[pantessa.com/dashboard/checkout](https://www.pantessa.com/dashboard/checkout)).
+Pantessa never holds it.
+
+```ts
+import { createCheckout, verifyWebhook } from 'pantessa/checkout'
+
+const checkout = createCheckout({ apiKey: process.env.PANTESSA_API_KEY! }) // yf_…, server-side only
+const order = await checkout.orders.create({
+  amount: '120.00', currency: 'EUR', reference: 'booking-481',
+  successUrl: 'https://shop.example/thanks', cancelUrl: 'https://shop.example/cart',
+})
+// 1. redirect the buyer to order.url
+// 2. in your webhook route, with the RAW body:
+const event = await verifyWebhook(rawBody, req.headers.get('x-pantessa-signature'), process.env.PANTESSA_WEBHOOK_SECRET!)
+if (event.type === 'checkout.order.paid') await fulfil(event.data.reference)
+```
+
+An order is `open` → `processing` (a payment is being confirmed on chain) →
+`paid`, or `expired` / `failed`. A webhook is retried with the same `event.id`,
+so handle each id once; if one is lost, `checkout.orders.retrieve(id)` is the
+source of truth. There is no field for a receiving address, so a leaked key
+cannot redirect a payment. Refunds are yours to send.
+
+---
+
 ## Drive a job with your own signer
 
 `pantessa/desk` is the other half of the agent story: not "pay for a call", but
@@ -617,6 +647,13 @@ with an explicit `targetOrigin` (never `'*'`).
 - `deskExecuteConsentMessage(intentId, wallet)` — the exact consent bytes the desk recovers.
 - `firstFundableOption(options, plan)` — the default option picker.
 - `DeskError` / `DEFAULT_RPC`.
+
+### `pantessa/checkout`
+
+- `createCheckout({ apiKey, baseUrl?, fetch? })` — `orders.create(input)` → `{ id, url, amountUsdc, expiresAt, status, livemode }`; `orders.retrieve(id)`; `orders.list({ status?, since?, limit? })`.
+- `verifyWebhook(rawBody, signatureHeader, secret, { toleranceSeconds? })` — verifies `X-Pantessa-Signature` and returns the `checkout.order.paid` event; throws `CheckoutError('signature')`.
+- `signWebhookPayload(rawBody, secret, timestamp)` — the same signature, for your own tests.
+- `CheckoutError` (`code`: `network` / `auth` / `invalid` / `not_found` / `rate_limited` / `unavailable` / `server` / `signature`), `CHECKOUT_PAID_EVENT`, `CHECKOUT_DEFAULT_BASE_URL`.
 
 ### Helpers
 
