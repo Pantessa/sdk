@@ -2,7 +2,8 @@
 
 This is the published **`pantessa`** npm package (repo `Yeetful/sdk`). Entry
 points: `pantessa` (top-level), `pantessa/agent`, `pantessa/client`,
-`pantessa/server`, `pantessa/next`, `pantessa/express`, `pantessa/embed`. Built
+`pantessa/server`, `pantessa/next`, `pantessa/express`, `pantessa/embed`,
+`pantessa/desk`, `pantessa/checkout`. Built
 with `tsup`; tested with `vitest`.
 
 **Renamed from `yeetful` at 1.0.0** (2026-08-05, the pantessa.com domain move).
