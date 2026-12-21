@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.0
+
+- **`pantessa/checkout`: route handlers that read the raw body and verify.**
+  The classic webhook mistake is parsing the body before checking its
+  signature. Two helpers remove it:
+  - `nextWebhookHandler({ secret, onEvent })` returns a `(Request) => Response`
+    handler for a Next.js App Router route (and any Fetch-API runtime). It reads
+    `request.text()`, verifies, then calls `onEvent`. 400 when the delivery is
+    not verified, 500 when the secret is unset or `onEvent` throws (so Pantessa
+    delivers again), else 200.
+  - `expressWebhookHandler({ secret, onEvent })` for Express. Works behind
+    `express.raw({ type: 'application/json' })` or reads the stream itself; a
+    body `express.json()` already parsed is refused with a 500 that says how to
+    mount the route. No dependency on Express.
+- **`verifyWebhook` no longer refuses an event type it does not know.** New
+  event types can be added on the server; a verified one now comes back as a
+  `CheckoutOtherEvent` (its `data` is `{}` when it carries none) instead of
+  throwing. The return type is `CheckoutEvent`; `isPaidEvent(event)` narrows it
+  exactly. Code that narrows with `event.type === 'checkout.order.paid'` keeps
+  compiling. A body that is not a string is refused with a clear message.
+- **Optional `description` on an order:** one plain line the buyer reads on
+  the pay page. Sent only when given; a server that does not take it yet
+  ignores it.
+- **Types follow what the server returns today:** `paidWith` (`usdc` or
+  `stock`) and `received` (what arrived, including shares on Robinhood Chain for
+  a store that takes them) on a paid order and on the paid event; `funding`,
+  `fundingStartedAt` and `payLink` on an order. All optional, so nothing breaks.
+
 ## 1.2.0
 
 - **New entry point `pantessa/checkout` — take a USDC payment on your own site,
