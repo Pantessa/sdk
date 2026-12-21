@@ -48,8 +48,9 @@ export interface CheckoutOrderInput {
   /** Your own id for what is being paid. Up to 200 characters. Comes back on the order and the webhook. */
   reference?: string
   /**
-   * One plain line the buyer reads on the pay page: what the payment is for (`'4 nights in Ericeira'`). Plain text,
-   * never HTML. Needs a server that accepts it; an older server ignores it.
+   * One plain line the buyer reads on the pay page: what the payment is for (`'4 nights in Ericeira'`). Plain text of
+   * at most 160 characters; markup and control characters are removed. Needs a server that accepts it; an older
+   * server ignores it.
    */
   description?: string
   /** Small and flat: up to 20 keys, 2,000 characters. Never shown on the pay page. */
@@ -73,6 +74,8 @@ export interface CheckoutOrderCreated {
   status: CheckoutOrderStatus
   /** False for a test order (a testnet or a drill). */
   livemode: boolean
+  /** What the buyer reads on the pay page, as the server cleaned it; null when the order has none. Absent from older servers. */
+  description?: string | null
 }
 
 /** One thing that arrived for a paid order: USDC on Base, or shares on Robinhood Chain for a store that takes them. */
@@ -103,8 +106,6 @@ export interface CheckoutOrder extends CheckoutOrderCreated {
   fundingStartedAt?: string | null
   /** The pay link this order was opened from. Absent on an order a server made directly. */
   payLink?: string
-  /** What the buyer reads on the pay page, when the order has one. */
-  description?: string | null
   displayAmount: string
   displayCurrency: CheckoutCurrency
   /** USD per EUR used for a euro order, else null. */

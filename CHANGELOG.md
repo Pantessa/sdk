@@ -20,9 +20,10 @@
   throwing. The return type is `CheckoutEvent`; `isPaidEvent(event)` narrows it
   exactly. Code that narrows with `event.type === 'checkout.order.paid'` keeps
   compiling. A body that is not a string is refused with a clear message.
-- **Optional `description` on an order:** one plain line the buyer reads on
-  the pay page. Sent only when given; a server that does not take it yet
-  ignores it.
+- **Optional `description` on an order:** one plain line (at most 160
+  characters, plain text) the buyer reads on the pay page, and read back on the
+  created order and the order. Sent only when given; a server that does not
+  take it yet ignores it.
 - **Types follow what the server returns today:** `paidWith` (`usdc` or
   `stock`) and `received` (what arrived, including shares on Robinhood Chain for
   a store that takes them) on a paid order and on the paid event; `funding`,
