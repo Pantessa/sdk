@@ -21,9 +21,9 @@
  * if (isPaidEvent(event)) fulfil(event.data.reference)
  * ```
  *
- * Or let a helper read the raw body and verify for you: `nextWebhookHandler` for
- * a Next.js route handler (any `Request` → `Response` runtime), and
- * `expressWebhookHandler` for Express.
+ * Or let a helper read the raw body and verify for you, and call `onPaid` for a
+ * paid order only: `nextWebhookHandler` for a Next.js route handler (any
+ * `Request` → `Response` runtime), and `expressWebhookHandler` for Express.
  *
  * There is no field for a receiving address, on purpose: an order is always paid
  * to the payout address you set while signed in on pantessa.com/dashboard/checkout.
@@ -308,35 +308,64 @@ export async function verifyWebhook(rawBody: string, signatureHeader: string | n
 
 // ── Route helpers: read the RAW body, verify, then hand you the event ──────────
 
-export interface WebhookHandlerOptions {
+interface WebhookHandlerBase {
   /** Your webhook secret (`whsec_…`), shown once on pantessa.com/dashboard/checkout. Read it from the environment. */
   secret: string | undefined
-  /**
-   * Called once per verified delivery. Fulfil here when `isPaidEvent(event)`. Return normally to answer 200; throw to
-   * answer 500, and Pantessa delivers the same event (same `event.id`) again later. Handle each id once.
-   */
-  onEvent: (event: CheckoutEvent) => unknown | Promise<unknown>
   toleranceSeconds?: number
+}
+
+/**
+ * What a webhook route helper runs. Give `onPaid`, `onEvent`, or both. Giving neither is a type error, and throws
+ * a TypeError when the helper is made.
+ *
+ * - `onPaid(event)`: called ONLY for `checkout.order.paid`, with the narrowed paid event. Fulfil here.
+ * - `onEvent(event)`: the catch-all. With `onPaid` given, it receives every OTHER verified event (never the paid
+ *   one, so nothing is fulfilled twice). Without `onPaid`, it receives every verified event, paid included: check
+ *   `isPaidEvent(event)` before you fulfil.
+ *
+ * A verified event that no callback takes is answered 200. Return normally to answer 200; throw to answer 500, and
+ * Pantessa delivers the same event (same `event.id`) again later. Handle each id once.
+ */
+export type WebhookHandlerOptions = WebhookHandlerBase &
+  (
+    | { onPaid: (event: CheckoutPaidEvent) => unknown | Promise<unknown>; onEvent?: (event: CheckoutEvent) => unknown | Promise<unknown> }
+    | { onPaid?: undefined; onEvent: (event: CheckoutEvent) => unknown | Promise<unknown> }
+  )
+
+function dispatcher(options: WebhookHandlerOptions): (event: CheckoutEvent) => Promise<void> {
+  const { onPaid, onEvent } = options as { onPaid?: (e: CheckoutPaidEvent) => unknown; onEvent?: (e: CheckoutEvent) => unknown }
+  if (typeof onPaid !== 'function' && typeof onEvent !== 'function') throw new TypeError('Pantessa webhook handler: give onPaid (called for checkout.order.paid only) or onEvent (called for every verified event).')
+  return async (event) => {
+    if (onPaid) {
+      if (isPaidEvent(event)) await onPaid(event)
+      else if (onEvent) await onEvent(event)
+      return
+    }
+    await onEvent!(event)
+  }
 }
 
 const answer = (status: number, body: Record<string, unknown>) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
 /**
  * A Next.js App Router route handler (and any runtime with `Request` and `Response`: Remix, Hono, Bun, workers).
- * It reads the raw body with `request.text()` before anything parses it, verifies the signature, and calls `onEvent`.
+ * It reads the raw body with `request.text()` before anything parses it, verifies the signature, and calls `onPaid`
+ * for a paid order only. Every other verified event is answered 200 (or passed to `onEvent`, if you give one).
  *
  * ```ts
  * // app/api/pantessa/webhook/route.ts
- * import { isPaidEvent, nextWebhookHandler } from 'pantessa/checkout'
+ * import { nextWebhookHandler } from 'pantessa/checkout'
  * export const POST = nextWebhookHandler({
  *   secret: process.env.PANTESSA_WEBHOOK_SECRET,
- *   onEvent: async (event) => { if (isPaidEvent(event)) await fulfil(event.data.reference) },
+ *   onPaid: async (event) => fulfilOnce(event.id, event.data.reference),
  * })
  * ```
  *
- * Answers 400 to a delivery that is not verified, 500 when the secret is unset or `onEvent` throws, else 200.
+ * Answers 400 to a delivery that is not verified (no callback runs), 500 when the secret is unset or a callback
+ * throws, else 200. Throws a TypeError at construction when neither `onPaid` nor `onEvent` is given.
  */
 export function nextWebhookHandler(options: WebhookHandlerOptions): (request: Request) => Promise<Response> {
+  const dispatch = dispatcher(options)
   return async (request) => {
     if (!options.secret) return answer(500, { error: 'PANTESSA_WEBHOOK_SECRET is not set on this server.' })
     const raw = await request.text()
@@ -347,7 +376,7 @@ export function nextWebhookHandler(options: WebhookHandlerOptions): (request: Re
       return answer(400, { error: err instanceof Error ? err.message : 'Webhook not verified.' })
     }
     try {
-      await options.onEvent(event)
+      await dispatch(event)
     } catch {
       return answer(500, { error: 'The handler failed. Pantessa will deliver this event again.' })
     }
@@ -399,16 +428,17 @@ function rawBodyOf(req: NodeWebhookRequest): Promise<string | null> {
  *
  * ```ts
  * import express from 'express'
- * import { expressWebhookHandler, isPaidEvent } from 'pantessa/checkout'
+ * import { expressWebhookHandler } from 'pantessa/checkout'
  * const app = express()
  * app.post('/pantessa/webhook', express.raw({ type: 'application/json' }), expressWebhookHandler({
  *   secret: process.env.PANTESSA_WEBHOOK_SECRET,
- *   onEvent: async (event) => { if (isPaidEvent(event)) await fulfil(event.data.reference) },
+ *   onPaid: async (event) => fulfilOnce(event.id, event.data.reference), // checkout.order.paid only
  * }))
  * app.use(express.json()) // the rest of your app, after the webhook route
  * ```
  */
 export function expressWebhookHandler(options: WebhookHandlerOptions): (req: NodeWebhookRequest, res: NodeWebhookResponse) => Promise<void> {
+  const dispatch = dispatcher(options)
   return async (req, res) => {
     if (!options.secret) {
       res.status(500).json({ error: 'PANTESSA_WEBHOOK_SECRET is not set on this server.' })
@@ -434,7 +464,7 @@ export function expressWebhookHandler(options: WebhookHandlerOptions): (req: Nod
       return
     }
     try {
-      await options.onEvent(event)
+      await dispatch(event)
     } catch {
       res.status(500).json({ error: 'The handler failed. Pantessa will deliver this event again.' })
       return

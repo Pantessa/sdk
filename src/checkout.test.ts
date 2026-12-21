@@ -206,3 +206,87 @@ describe('description on an order', () => {
     expect(JSON.parse(init.body as string).description).toBe('4 nights in Ericeira')
   })
 })
+
+describe('onPaid: verified is not paid', () => {
+  const secret = 'whsec_onpaid'
+  const now = () => Math.floor(Date.now() / 1000)
+  const paid = JSON.stringify({ id: 'evt_co_p', type: CHECKOUT_PAID_EVENT, created: '2026-12-21T12:00:00.000Z', data: { id: 'co_p', reference: 'r-p', metadata: null, amountUsdc: '10.00', payer: '0xa', txHash: '0xb', paidAt: '2026-12-21T12:00:00.000Z', livemode: true } })
+  const test = JSON.stringify({ id: 'evt_test_1', type: 'checkout.test', created: '2026-12-21T12:00:00.000Z', data: { id: 'co_t' } })
+  const nextReq = async (raw: string, sig: string) => new Request('https://shop.example/hook', { method: 'POST', body: raw, headers: { 'content-type': 'application/json', 'x-pantessa-signature': sig } })
+  const expressReq = (raw: string, sig: string) => {
+    const r = Readable.from([]) as Readable & { headers: Record<string, string>; body?: unknown }
+    r.headers = { 'content-type': 'application/json', 'x-pantessa-signature': sig }
+    r.body = Buffer.from(raw)
+    return r
+  }
+  const expressRes = () => {
+    const out: { status?: number } = {}
+    return { out, res: { status: (code: number) => ((out.status = code), { json: () => undefined }) } }
+  }
+
+  it('Next: a paid event reaches onPaid, narrowed', async () => {
+    const refs: (string | null)[] = []
+    const POST = nextWebhookHandler({ secret, onPaid: (e) => void refs.push(e.data.reference) })
+    expect((await POST(await nextReq(paid, await signWebhookPayload(paid, secret, now())))).status).toBe(200)
+    expect(refs).toEqual(['r-p'])
+  })
+
+  it('Next: a checkout.test event answers 200 and does not reach onPaid', async () => {
+    const onPaid = vi.fn()
+    const POST = nextWebhookHandler({ secret, onPaid })
+    expect((await POST(await nextReq(test, await signWebhookPayload(test, secret, now())))).status).toBe(200)
+    expect(onPaid).not.toHaveBeenCalled()
+  })
+
+  it('Next: a bad signature answers 400 and reaches neither callback', async () => {
+    const onPaid = vi.fn()
+    const onEvent = vi.fn()
+    const POST = nextWebhookHandler({ secret, onPaid, onEvent })
+    expect((await POST(await nextReq(paid, await signWebhookPayload(paid, 'whsec_other', now())))).status).toBe(400)
+    expect((await POST(await nextReq(test, 't=1,v1=00'))).status).toBe(400)
+    expect(onPaid).not.toHaveBeenCalled()
+    expect(onEvent).not.toHaveBeenCalled()
+  })
+
+  it('both given: onPaid gets the paid event, onEvent gets only the rest', async () => {
+    const onPaid = vi.fn()
+    const onEvent = vi.fn()
+    const POST = nextWebhookHandler({ secret, onPaid, onEvent })
+    await POST(await nextReq(paid, await signWebhookPayload(paid, secret, now())))
+    await POST(await nextReq(test, await signWebhookPayload(test, secret, now())))
+    expect(onPaid).toHaveBeenCalledOnce()
+    expect(onEvent).toHaveBeenCalledOnce()
+    expect(onEvent.mock.calls[0]?.[0]?.type).toBe('checkout.test')
+  })
+
+  it('onEvent alone gets every verified event, paid included', async () => {
+    const types: string[] = []
+    const POST = nextWebhookHandler({ secret, onEvent: (e) => void types.push(e.type) })
+    await POST(await nextReq(paid, await signWebhookPayload(paid, secret, now())))
+    await POST(await nextReq(test, await signWebhookPayload(test, secret, now())))
+    expect(types).toEqual([CHECKOUT_PAID_EVENT, 'checkout.test'])
+  })
+
+  it('Express: paid reaches onPaid; checkout.test answers 200 without it; a bad signature answers 400 and reaches nothing', async () => {
+    const onPaid = vi.fn()
+    const h = expressWebhookHandler({ secret, onPaid })
+    const a = expressRes()
+    await h(expressReq(paid, await signWebhookPayload(paid, secret, now())), a.res)
+    expect(a.out.status).toBe(200)
+    expect(onPaid).toHaveBeenCalledOnce()
+    const b = expressRes()
+    await h(expressReq(test, await signWebhookPayload(test, secret, now())), b.res)
+    expect(b.out.status).toBe(200)
+    const c = expressRes()
+    await h(expressReq(paid, await signWebhookPayload(paid, 'whsec_other', now())), c.res)
+    expect(c.out.status).toBe(400)
+    expect(onPaid).toHaveBeenCalledOnce()
+  })
+
+  it('a handler with neither callback is a type error and throws when made', () => {
+    // @ts-expect-error onPaid or onEvent is required
+    expect(() => nextWebhookHandler({ secret })).toThrow(/onPaid/)
+    // @ts-expect-error onPaid or onEvent is required
+    expect(() => expressWebhookHandler({ secret })).toThrow(/onPaid/)
+  })
+})

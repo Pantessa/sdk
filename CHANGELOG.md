@@ -2,24 +2,33 @@
 
 ## 1.3.0
 
-- **`pantessa/checkout`: route handlers that read the raw body and verify.**
-  The classic webhook mistake is parsing the body before checking its
-  signature. Two helpers remove it:
-  - `nextWebhookHandler({ secret, onEvent })` returns a `(Request) => Response`
-    handler for a Next.js App Router route (and any Fetch-API runtime). It reads
-    `request.text()`, verifies, then calls `onEvent`. 400 when the delivery is
-    not verified, 500 when the secret is unset or `onEvent` throws (so Pantessa
-    delivers again), else 200.
-  - `expressWebhookHandler({ secret, onEvent })` for Express. Works behind
-    `express.raw({ type: 'application/json' })` or reads the stream itself; a
-    body `express.json()` already parsed is refused with a 500 that says how to
-    mount the route. No dependency on Express.
-- **`verifyWebhook` no longer refuses an event type it does not know.** New
-  event types can be added on the server; a verified one now comes back as a
-  `CheckoutOtherEvent` (its `data` is `{}` when it carries none) instead of
-  throwing. The return type is `CheckoutEvent`; `isPaidEvent(event)` narrows it
-  exactly. Code that narrows with `event.type === 'checkout.order.paid'` keeps
-  compiling. A body that is not a string is refused with a clear message.
+- **BEHAVIOUR CHANGE in `verifyWebhook`: verified no longer means paid.** An
+  event of a type this version does not know is returned, not refused: check
+  `event.type` or use `isPaidEvent(event)` before you fulfil. (1.2.0 refused a
+  body without `data.id`, which new event types, such as a test event, may
+  not carry.) The return type is `CheckoutEvent = CheckoutPaidEvent |
+  CheckoutOtherEvent` (its `data` is `{}` when the event carries none). Code
+  that narrows with `event.type === 'checkout.order.paid'` keeps compiling. A
+  body that is not a string is refused with a clear message.
+- **`pantessa/checkout`: route handlers that read the raw body, verify, and
+  fulfil only on a paid order.** The classic webhook mistakes are parsing the
+  body before checking its signature, and fulfilling on any event. Two helpers
+  remove both:
+  - `nextWebhookHandler({ secret, onPaid, onEvent? })` returns a
+    `(Request) => Response` handler for a Next.js App Router route (and any
+    Fetch-API runtime).
+  - `expressWebhookHandler({ secret, onPaid, onEvent? })` for Express. Works
+    behind `express.raw({ type: 'application/json' })` or reads the stream
+    itself; a body `express.json()` already parsed is refused with a 500 that
+    says how to mount the route. No dependency on Express.
+  - `onPaid(event)` runs for `checkout.order.paid` ONLY, with the narrowed
+    event. Every other verified type is answered 200 and never reaches it.
+    `onEvent` is the optional catch-all: with `onPaid` it receives every other
+    type (never the paid one); alone it receives every verified event, paid
+    included. Giving neither is a type error and throws when the handler is
+    made.
+  - 400 when the delivery is not verified (no callback runs), 500 when the
+    secret is unset or a callback throws (Pantessa delivers again), else 200.
 - **Optional `description` on an order:** one plain line (at most 160
   characters, plain text) the buyer reads on the pay page, and read back on the
   created order and the order. Sent only when given; a server that does not
