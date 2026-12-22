@@ -373,33 +373,30 @@ x402 is a natural fit for agent tooling — drop `withPayment` in front of any M
 
 ---
 
-## Take a USDC payment on your site
+## Take a payment on your site
 
-`pantessa/checkout` is a hosted checkout for USDC on Base. Your server makes an
-order, the buyer pays on Pantessa's pay page with one signature, and the money
-goes **straight to your payout address** (set once, signed in, on
-[pantessa.com/dashboard/checkout](https://www.pantessa.com/dashboard/checkout)).
+`pantessa/checkout`: your server makes an order, the buyer pays on Pantessa's
+pay page from their own wallet, and the money goes **straight to your payout
+address** (set signed in on [pantessa.com/dashboard/checkout](https://www.pantessa.com/dashboard/checkout)).
 Pantessa never holds it.
 
 ```ts
-import { createCheckout, verifyWebhook } from 'pantessa/checkout'
+import { createCheckout, nextWebhookHandler } from 'pantessa/checkout'
 
-const checkout = createCheckout({ apiKey: process.env.PANTESSA_API_KEY! }) // yf_…, server-side only
-const order = await checkout.orders.create({
-  amount: '120.00', currency: 'EUR', reference: 'booking-481',
-  successUrl: 'https://shop.example/thanks', cancelUrl: 'https://shop.example/cart',
+const checkout = createCheckout({ apiKey: process.env.PANTESSA_API_KEY! }) // yf_…, server side only
+const order = await checkout.orders.create({ amount: '120.00', currency: 'EUR', reference: 'booking-481', successUrl: 'https://shop.example/thanks' })
+// redirect the buyer to order.url
+
+// app/api/pantessa/webhook/route.ts: reads the RAW body, verifies, and calls onPaid for a paid order ONLY
+export const POST = nextWebhookHandler({
+  secret: process.env.PANTESSA_WEBHOOK_SECRET,
+  onPaid: async (event) => fulfil(event.id, event.data.reference),
 })
-// 1. redirect the buyer to order.url
-// 2. in your webhook route, with the RAW body:
-const event = await verifyWebhook(rawBody, req.headers.get('x-pantessa-signature'), process.env.PANTESSA_WEBHOOK_SECRET!)
-if (event.type === 'checkout.order.paid') await fulfil(event.data.reference)
 ```
 
-An order is `open` → `processing` (a payment is being confirmed on chain) →
-`paid`, or `expired` / `failed`. A webhook is retried with the same `event.id`,
-so handle each id once; if one is lost, `checkout.orders.retrieve(id)` is the
-source of truth. There is no field for a receiving address, so a leaked key
-cannot redirect a payment. Refunds are yours to send.
+Express: `app.post('/pantessa/webhook', express.raw({ type: 'application/json' }), expressWebhookHandler({ secret, onPaid }))`,
+before `express.json()`. Every other verified event (a test event, a new type) is answered 200 and never reaches `onPaid`. A webhook is retried with the same `event.id`: handle each id once. On your thank-you page,
+`checkout.orders.retrieve(id)` is the truth, never the redirect alone. Full guide: [pantessa.com/checkout/install.md](https://www.pantessa.com/checkout/install.md).
 
 ---
 
@@ -650,8 +647,9 @@ with an explicit `targetOrigin` (never `'*'`).
 
 ### `pantessa/checkout`
 
-- `createCheckout({ apiKey, baseUrl?, fetch? })` — `orders.create(input)` → `{ id, url, amountUsdc, expiresAt, status, livemode }`; `orders.retrieve(id)`; `orders.list({ status?, since?, limit? })`.
-- `verifyWebhook(rawBody, signatureHeader, secret, { toleranceSeconds? })` — verifies `X-Pantessa-Signature` and returns the `checkout.order.paid` event; throws `CheckoutError('signature')`.
+- `createCheckout({ apiKey, baseUrl?, fetch? })` — `orders.create(input)` (`amount`, `currency`, `successUrl`, optional `cancelUrl`, `reference`, `metadata`, `description`, `expiresInSeconds`) → `{ id, url, amountUsdc, expiresAt, status, livemode }`; `orders.retrieve(id)`; `orders.list({ status?, since?, limit? })`.
+- `verifyWebhook(rawBody, signatureHeader, secret, { toleranceSeconds? })` — verifies `X-Pantessa-Signature` against the raw body and returns the event (`CheckoutEvent`); throws `CheckoutError('signature')`. An event type it does not know is returned, not refused. `isPaidEvent(event)` narrows to `checkout.order.paid`.
+- `nextWebhookHandler({ secret, onPaid, onEvent? })` / `expressWebhookHandler({ secret, onPaid, onEvent? })` — route handlers that read the raw body and verify. `onPaid` runs for `checkout.order.paid` only, with the narrowed event. `onEvent` is the optional catch-all: with `onPaid` it gets every other verified type; alone it gets every verified type, paid included. One of the two is required. 400 unverified (nothing runs), 500 when a callback throws so the delivery is retried, 200 otherwise.
 - `signWebhookPayload(rawBody, secret, timestamp)` — the same signature, for your own tests.
 - `CheckoutError` (`code`: `network` / `auth` / `invalid` / `not_found` / `rate_limited` / `unavailable` / `server` / `signature`), `CHECKOUT_PAID_EVENT`, `CHECKOUT_DEFAULT_BASE_URL`.
 
