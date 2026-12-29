@@ -450,8 +450,10 @@ const label = store.stocks.shares
 
 `store.retrieve()` needs a server that has this read. One that does not
 answers 404, and the call throws `CheckoutError` with `code: 'not_found'`.
-Then nothing is known: say nothing about stocks. The answer never holds your
-payout address, a key or a secret.
+Then nothing is known: say nothing about stocks. The other errors are the ones
+`orders` gives (`auth`, `unavailable`, `network`). The answer never holds your
+payout address, a key or a secret. It is one small read: keep the answer for a
+minute or so instead of asking on every page view.
 
 #### A handler that branches on `paidInShares`
 
@@ -545,12 +547,15 @@ it('books USDC for an order paid in USDC', async () => {
 A sample is for your own tests of your own handler. It is not a payment and
 nothing moved: its id starts `co_sample`, its `livemode` is always false, its
 transaction hash is zeros, and the share tokens and prices in it are made up.
-`orders.retrieve` does not know it. If your handler must not act on test
-orders, check `event.data.livemode`. The samples test your code; they do not
-show a buyer paying. A runnable store that does all of the above in one file
+`orders.retrieve` does not know it and throws `not_found`, so a handler that
+reads the order back has to skip that for a sample. A handler should not ship
+anything for an event whose `livemode` is false. The samples test your code;
+they do not show a buyer paying. A runnable store that does all of the above in one file
 is in [`examples/checkout-stocks`](https://github.com/Pantessa/sdk/tree/main/examples/checkout-stocks).
 
-What is not here: Pantessa does not sell shares for your store. A store that
+What is not here: there is no sandbox for share payments and there are no
+test shares, so the only way to see a real one is a real order, paid with real
+shares. Pantessa does not sell shares for your store. A store that
 wants USDC only does not opt in, and a buyer who holds tokenized stocks sells
 them for USDC in their own wallet. Giving up shares to pay can be a taxable
 event for the buyer, and a store should ask its own accountant how to record
