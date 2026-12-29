@@ -1,5 +1,5 @@
 /**
- * `pantessa/checkout` — take a USDC payment on your own site, paid straight to you.
+ * `pantessa/checkout` — take a payment on your own site, in USDC or in tokenized stocks, paid straight to you.
  *
  * Pantessa Checkout has the shape of a hosted card checkout: your SERVER makes an
  * order with your secret key, you send the buyer to the hosted pay page, and you
@@ -24,6 +24,12 @@
  * Or let a helper read the raw body and verify for you, and call `onPaid` for a
  * paid order only: `nextWebhookHandler` for a Next.js route handler (any
  * `Request` → `Response` runtime), and `expressWebhookHandler` for Express.
+ *
+ * A buyer who holds tokenized stocks can pay in one of two ways, and your code must keep them apart:
+ * sold for USDC in the buyer's own wallet (you receive USDC, `paidWith` is `usdc`, nothing changes for you), or,
+ * for a store that opted in, shares as they are (`paidWith` is `stock`, no USDC moved, `received` lists the shares).
+ * Fulfil both the same way: paid is paid. Record them differently: `paidInShares`, `sharesReceived`, `usdcReceived`
+ * and `describeReceived` read what arrived, and `samplePaidEvent` / `sampleSharesPaidEvent` let you test your handler.
  *
  * There is no field for a receiving address, on purpose: an order is always paid
  * to the payout address you set while signed in on pantessa.com/dashboard/checkout.
@@ -97,11 +103,39 @@ export interface CheckoutReceived {
   [key: string]: unknown
 }
 
+/**
+ * One holding of shares that arrived, as `sharesReceived` returns it: the price fields are always there and typed,
+ * so your records never hold an unpriced share by accident.
+ */
+export interface CheckoutShareReceived extends CheckoutReceived {
+  /** Dollars per share: the price the server read when it priced this payment. */
+  priceUsd: number
+  /** When that price was printed, as an ISO time. */
+  priceAsOf: string
+  /** What these shares were worth at that price, in dollars, to the cent. Their worth moves with the market afterwards. */
+  valueUsd: number
+  /** When the transaction was mined, where the server read it. */
+  minedAt?: string
+  /** True when the shares arrived after the order's hold ran out. The order is paid all the same. */
+  late?: boolean
+}
+
+/** The USDC that arrived, as `usdcReceived` returns it. Both are strings: do sums on `amountAtomic` with `BigInt`, never on floats. */
+export interface CheckoutUsdcReceived {
+  /** Decimal string with at least two decimals: `'430.00'`. `'0.00'` when no USDC arrived. */
+  amount: string
+  /** The same amount in USDC's smallest unit (six decimals): `'430000000'`. `'0'` when no USDC arrived. */
+  amountAtomic: string
+}
+
 /** How a paid order was paid: `usdc`, or `stock` when shares were received as they are (then no USDC moved). */
 export type CheckoutPaidWith = 'usdc' | 'stock'
 
 export interface CheckoutOrder extends CheckoutOrderCreated {
-  /** True while the buyer converts what they hold into USDC to pay. The status stays `open`: keep holding stock for it. */
+  /**
+   * True while the buyer converts what they hold (a tokenized stock, another coin) into USDC to pay. NOT paid, and it
+   * may never be: the status stays `open`. Keep holding stock for it; fulfil only on `status: 'paid'` or the paid event.
+   */
   funding?: boolean
   fundingStartedAt?: string | null
   /** The pay link this order was opened from. Absent on an order a server made directly. */
@@ -118,12 +152,32 @@ export interface CheckoutOrder extends CheckoutOrderCreated {
   /** The wallet that paid, lower-cased. */
   payer: string | null
   txHash: string | null
-  /** Set once paid. */
+  /** Set once paid. Absent from a server older than share payments, which is only ever paid in USDC. */
   paidWith?: CheckoutPaidWith | null
-  /** Set once paid: what arrived, read from the chain. */
+  /**
+   * Set once paid: what arrived, read from the chain. This, not `amountUsdc`, is what your records should book:
+   * `amountUsdc` is the order's price in dollars, and when `paidWith` is `stock` no USDC moved. Read it with
+   * `usdcReceived(order)` and `sharesReceived(order)`.
+   */
   received?: CheckoutReceived[] | null
   paidAt: string | null
   createdAt: string
+}
+
+/** What `store.retrieve` answers: your store as the server knows it. Never an address, a key or a secret. */
+export interface CheckoutStore {
+  /** The name a buyer reads on the pay page. */
+  name: string
+  /** True while the store is not taking payments. */
+  paused: boolean
+  /** What `livemode` will be on an order this key makes now: false on a test network or a drill. */
+  livemode: boolean
+  stocks: {
+    /** This server lets a buyer pay from tokenized stocks at all: sold for USDC in the buyer's own wallet, and you receive USDC. */
+    offered: boolean
+    /** This store receives shares as they are: it opted in, and the server offers it. Never true while `offered` is false. */
+    shares: boolean
+  }
 }
 
 export interface CheckoutOrderList {
@@ -149,11 +203,14 @@ export interface CheckoutPaidEvent {
     amountUsdc: string
     displayAmount: string
     displayCurrency: CheckoutCurrency
+    /** The network the order was priced on. Shares arrive on another one: each `received` entry names its own `chain`. */
     network: string
     payer: string
+    /** The paying transaction. For shares it is on the chain the `received` entries name, not on `network`. */
     txHash: string
     /** `amountUsdc` is the order's price in dollars; when this is `stock` no USDC moved and `received` lists the shares. */
     paidWith?: CheckoutPaidWith | null
+    /** What arrived. Book this, not `amountUsdc`: read it with `usdcReceived(event)` and `sharesReceived(event)`. */
     received?: CheckoutReceived[] | null
     paidAt: string
     livemode: boolean
@@ -225,6 +282,17 @@ export interface Checkout {
     retrieve(id: string): Promise<CheckoutOrder>
     list(query?: CheckoutOrderList): Promise<CheckoutOrder[]>
   }
+  store: {
+    /**
+     * Ask the server about your own store, so your site can label its own button truthfully: say "tokenized stocks"
+     * only when `stocks.offered` is true, and "we receive the shares" only when `stocks.shares` is true.
+     *
+     * Needs a server that has this read. An older one answers 404, and this throws `CheckoutError` with code
+     * `not_found`: then nothing is known, so say nothing about stocks. An answer that is not a store throws code
+     * `server`. A missing or malformed `stocks` reads as `{ offered: false, shares: false }`, never as true.
+     */
+    retrieve(): Promise<CheckoutStore>
+  }
 }
 
 const codeFor = (status: number): CheckoutErrorCode => (status === 401 || status === 403 ? 'auth' : status === 404 ? 'not_found' : status === 429 ? 'rate_limited' : status === 503 ? 'unavailable' : status >= 500 ? 'server' : 'invalid')
@@ -257,7 +325,252 @@ export function createCheckout(options: CheckoutOptions): Checkout {
         return (await call<{ orders: CheckoutOrder[] }>('GET', `/api/checkout/orders${qs ? `?${qs}` : ''}`)).orders
       },
     },
+    store: {
+      retrieve: async () => {
+        let raw: unknown
+        try {
+          raw = await call<unknown>('GET', '/api/checkout/store')
+        } catch (err) {
+          if (err instanceof CheckoutError && err.code === 'not_found') throw new CheckoutError('not_found', 'This server cannot describe your store yet (GET /api/checkout/store answered 404). Nothing is known about stocks: say nothing about them.', 404, err)
+          throw err
+        }
+        const s = raw as { name?: unknown; paused?: unknown; livemode?: unknown; stocks?: { offered?: unknown; shares?: unknown } | null }
+        if (!s || typeof s !== 'object' || typeof s.name !== 'string' || typeof s.paused !== 'boolean' || typeof s.livemode !== 'boolean') throw new CheckoutError('server', 'Pantessa Checkout did not answer with a store.')
+        // Strict on purpose: only a literal `true` from the server ever lets a site say "stocks".
+        const offered = s.stocks?.offered === true
+        return { name: s.name, paused: s.paused, livemode: s.livemode, stocks: { offered, shares: offered && s.stocks?.shares === true } }
+      },
+    },
   }
+}
+
+// ── Reading what arrived ──────────────────────────────────────────────────
+//
+// Pure, and they never throw: a webhook handler that throws is delivered again, so a helper that threw on an odd
+// payload would hold up an order that IS paid. Odd input reads as "nothing", never as money.
+
+/** What the helpers below read: an order, a verified event, or a paid event's `data`. */
+export type CheckoutPaidSource = CheckoutOrder | CheckoutEvent | CheckoutPaidEvent['data'] | null | undefined
+
+type Rec = Record<string, unknown>
+const isRec = (v: unknown): v is Rec => !!v && typeof v === 'object' && !Array.isArray(v)
+const ATOMS = /^[0-9]{1,78}$/
+
+/** The paid order inside `x`, or null when `x` is not a paid order (open, funding, processing, expired, another event, not an order at all). */
+function paidOf(x: unknown): Rec | null {
+  if (!isRec(x)) return null
+  let d = x
+  if (typeof d.type === 'string' && 'data' in d) {
+    if (d.type !== CHECKOUT_PAID_EVENT || !isRec(d.data)) return null
+    d = d.data
+  }
+  // An order carries its status. The paid event's data carries none (it is only ever sent for a paid order), so there
+  // the order's id is what says "this is one".
+  if (d.status === undefined ? typeof d.id !== 'string' : d.status !== 'paid') return null
+  return d
+}
+
+/**
+ * True when the order was paid in shares as they are (`paidWith` is `stock`): shares arrived at your payout address
+ * and NO USDC moved. Fulfil exactly as for USDC (paid is paid); record it differently.
+ *
+ * False for an order paid in USDC, including one whose buyer sold a tokenized stock for USDC in their own wallet
+ * first. False for anything not paid: an open order, one with `funding: true`, another event type, `null`. False
+ * when `paidWith` is absent (a server older than share payments is only ever paid in USDC). Never throws.
+ */
+export function paidInShares(x: CheckoutPaidSource): boolean {
+  return paidOf(x)?.paidWith === 'stock'
+}
+
+/**
+ * The shares that arrived, one entry per holding, each with `priceUsd`, `priceAsOf` and `valueUsd` present and typed.
+ * `[]` unless the order was paid in shares (`paidInShares`). Do sums on `amountAtomic` (a string of digits) with
+ * `BigInt` and `decimals`; `amount` is the same number as people read it.
+ *
+ * An entry that is not a whole priced share entry (no price, a price that is not a positive number, an amount that
+ * is not digits) is DROPPED, not returned half-read and not thrown on: a handler that throws would hold up a paid
+ * order. So if you must be sure nothing was dropped, compare the length with `received.length` on the order or the
+ * event's `data`; `describeReceived` also says how many it could not read. A `priceAsOf` sent as milliseconds is
+ * returned as an ISO time. Never throws.
+ */
+export function sharesReceived(x: CheckoutPaidSource): CheckoutShareReceived[] {
+  const d = paidOf(x)
+  if (!d || d.paidWith !== 'stock' || !Array.isArray(d.received)) return []
+  const out: CheckoutShareReceived[] = []
+  for (const r of d.received as unknown[]) {
+    if (!isRec(r)) continue
+    const asOf = typeof r.priceAsOf === 'number' && Number.isFinite(r.priceAsOf) ? new Date(r.priceAsOf) : typeof r.priceAsOf === 'string' && r.priceAsOf ? new Date(r.priceAsOf) : null
+    if (!asOf || Number.isNaN(asOf.getTime())) continue
+    if (typeof r.priceUsd !== 'number' || !Number.isFinite(r.priceUsd) || r.priceUsd <= 0) continue
+    if (typeof r.valueUsd !== 'number' || !Number.isFinite(r.valueUsd) || r.valueUsd < 0) continue
+    if (typeof r.symbol !== 'string' || !r.symbol || typeof r.token !== 'string' || typeof r.amount !== 'string' || !r.amount) continue
+    if (typeof r.amountAtomic !== 'string' || !ATOMS.test(r.amountAtomic) || typeof r.decimals !== 'number' || !Number.isInteger(r.decimals) || r.decimals < 0 || r.decimals > 77) continue
+    const share: CheckoutShareReceived = {
+      ...r,
+      symbol: r.symbol,
+      token: r.token,
+      decimals: r.decimals,
+      amountAtomic: r.amountAtomic,
+      amount: r.amount,
+      chain: typeof r.chain === 'string' ? r.chain : '',
+      chainId: typeof r.chainId === 'number' ? r.chainId : null,
+      txHash: typeof r.txHash === 'string' ? r.txHash : null,
+      priceUsd: r.priceUsd,
+      priceAsOf: asOf.toISOString(),
+      valueUsd: r.valueUsd,
+    }
+    if (typeof share.minedAt !== 'string') delete share.minedAt
+    if (typeof share.late !== 'boolean') delete share.late
+    out.push(share)
+  }
+  return out
+}
+
+const centsText = (cents: number) => `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`
+
+/**
+ * What the shares that arrived were worth in dollars when the server priced them, to the cent, as a decimal string
+ * (`'430.00'`): the sum of `valueUsd` over `sharesReceived(x)`. `'0.00'` when no shares arrived. It is a record of
+ * that moment, not what the shares are worth now, and it can be a cent or two above the order's price because each
+ * holding is rounded up. Never throws.
+ */
+export function sharesValueUsd(x: CheckoutPaidSource): string {
+  return centsText(sharesReceived(x).reduce((n, s) => n + Math.round(s.valueUsd * 100), 0))
+}
+
+/**
+ * The USDC that really arrived: book this, never `amountUsdc` (which is the order's price, whatever it was paid
+ * with). `{ amount: '430.00', amountAtomic: '430000000' }` for an order paid in USDC.
+ * `{ amount: '0.00', amountAtomic: '0' }` when none arrived: the order was paid in shares, is not paid yet (open,
+ * `funding: true`, processing, expired), or is paid in some way this version cannot read.
+ *
+ * Read from `received`. A paid order from a server too old to send `received` was paid its price in USDC, so there
+ * (and only there, or when the server says `paidWith: 'usdc'`) `amountUsdc` is used. Never throws.
+ */
+export function usdcReceived(x: CheckoutPaidSource): CheckoutUsdcReceived {
+  const none: CheckoutUsdcReceived = { amount: '0.00', amountAtomic: '0' }
+  const d = paidOf(x)
+  if (!d || d.paidWith === 'stock') return none
+  let atoms: bigint | null = null
+  if (Array.isArray(d.received)) {
+    for (const r of d.received as unknown[]) {
+      if (isRec(r) && r.symbol === 'USDC' && r.decimals === 6 && typeof r.amountAtomic === 'string' && ATOMS.test(r.amountAtomic)) atoms = (atoms ?? 0n) + BigInt(r.amountAtomic)
+    }
+  }
+  const old = (d.paidWith === undefined || d.paidWith === null) && !Array.isArray(d.received)
+  if (atoms === null && (d.paidWith === 'usdc' || old)) {
+    const m = typeof d.amountUsdc === 'string' ? /^(\d{1,30})(?:\.(\d{1,6}))?$/.exec(d.amountUsdc) : null
+    if (m) atoms = BigInt(m[1]!) * 1_000_000n + BigInt((m[2] ?? '').padEnd(6, '0'))
+  }
+  if (atoms === null || atoms === 0n) return none
+  return { amount: `${atoms / 1_000_000n}.${(atoms % 1_000_000n).toString().padStart(6, '0').replace(/0{1,4}$/, '')}`, amountAtomic: atoms.toString() }
+}
+
+const plain = (s: string) => s.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 40)
+const shortShares = (amount: string) => (/^\d+\.\d+$/.test(amount) ? amount.replace(/0+$/, '').replace(/\.$/, '') : plain(amount))
+
+/**
+ * What arrived, in one line for a log, an email or an order page: `'430.00 USDC'`, or
+ * `'1.2034 AAPL + 0.5 SPY (worth $430.00)'` for shares (the worth is what the server priced them at then).
+ * `'nothing yet'` for anything not paid, an order with `funding: true` included.
+ *
+ * For people to read, NEVER for money maths: do not parse it. Use `usdcReceived`, `sharesReceived` and
+ * `sharesValueUsd` for numbers. It is plain text: escape it like any other text before it goes into a page.
+ * Share entries it could not read are counted in words (`'… + 1 holding not read (worth at least $276.78)'`); a
+ * share-paid order with no list reads `'shares (not listed)'`. Never throws.
+ */
+export function describeReceived(x: CheckoutPaidSource): string {
+  const d = paidOf(x)
+  if (!d) return 'nothing yet'
+  if (d.paidWith === 'stock') {
+    const shares = sharesReceived(x)
+    const unread = (Array.isArray(d.received) ? d.received.length : 0) - shares.length
+    const parts = shares.map((s) => `${shortShares(s.amount)} ${plain(s.symbol)}`)
+    if (unread > 0) parts.push(`${unread} holding${unread === 1 ? '' : 's'} not read`)
+    if (parts.length === 0) return 'shares (not listed)'
+    return `${parts.join(' + ')}${shares.length ? ` (worth ${unread > 0 ? 'at least ' : ''}$${sharesValueUsd(x)})` : ''}`
+  }
+  const usdc = usdcReceived(x)
+  return usdc.amountAtomic === '0' ? 'paid, in a way this version of the SDK cannot read' : `${usdc.amount} USDC`
+}
+
+// ── Sample events, for your own tests of your own handler ─────────────────
+
+const SAMPLE_TX = `0x${'0'.repeat(60)}fa4e`
+const SAMPLE_PAYER = `0x${'0'.repeat(36)}fa4e`
+const SAMPLE_AT = '2026-01-01T00:00:00.000Z'
+
+function sampleEvent(defaultId: string, paidWith: CheckoutPaidWith, received: (txHash: string, amountUsdc: string) => CheckoutReceived[], overrides: Partial<CheckoutPaidEvent['data']>): CheckoutPaidEvent {
+  const o = isRec(overrides) ? overrides : {}
+  const asked = typeof o.id === 'string' && o.id ? o.id : defaultId
+  const id = asked.startsWith('co_sample') ? asked : `co_sample_${asked}`
+  const amountUsdc = typeof o.amountUsdc === 'string' ? o.amountUsdc : '430.00'
+  const txHash = typeof o.txHash === 'string' ? o.txHash : SAMPLE_TX
+  const paidAt = typeof o.paidAt === 'string' ? o.paidAt : SAMPLE_AT
+  return {
+    id: `evt_${id}`,
+    type: CHECKOUT_PAID_EVENT,
+    created: paidAt,
+    data: {
+      reference: 'sample-order-1',
+      metadata: null,
+      displayAmount: amountUsdc,
+      displayCurrency: 'USD',
+      network: 'eip155:8453',
+      payer: SAMPLE_PAYER,
+      paidWith,
+      received: received(txHash, amountUsdc),
+      ...o,
+      id,
+      amountUsdc,
+      txHash,
+      paidAt,
+      // Always: a sample is never a payment.
+      livemode: false,
+    },
+  }
+}
+
+/**
+ * A `checkout.order.paid` event for an order paid in USDC, for YOUR OWN TESTS of YOUR OWN handler. It has the keys a
+ * real event has. It is not a payment and nothing moved: the id starts `co_sample`, `livemode` is false, and the
+ * transaction hash is zeros. Sign it with `signWebhookPayload` and your test secret, and post it at your handler.
+ *
+ * `overrides` replace fields of `data` (`reference`, `metadata`, `amountUsdc`, …). `received` follows `amountUsdc`
+ * and `txHash` unless you give your own. Two things cannot be overridden, so a sample can never pass for a payment:
+ * `livemode` stays false, and an `id` that does not start `co_sample` gets that prefix. The event's own id is
+ * `evt_<data.id>`, as on a real event. Each call returns a new object.
+ */
+export function samplePaidEvent(overrides: Partial<CheckoutPaidEvent['data']> = {}): CheckoutPaidEvent {
+  return sampleEvent(
+    'co_sample_usdc',
+    'usdc',
+    (txHash, amountUsdc) => {
+      const m = /^(\d{1,30})(?:\.(\d{1,6}))?$/.exec(amountUsdc)
+      const atoms = m ? BigInt(m[1]!) * 1_000_000n + BigInt((m[2] ?? '').padEnd(6, '0')) : 430_000_000n
+      return [{ symbol: 'USDC', token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', decimals: 6, amountAtomic: atoms.toString(), amount: m ? amountUsdc : '430.00', chain: 'Base', chainId: 8453, txHash }]
+    },
+    overrides,
+  )
+}
+
+/**
+ * A `checkout.order.paid` event for an order paid in shares as they are, two holdings in one transaction, for YOUR
+ * OWN TESTS of YOUR OWN handler: `paidWith` is `stock`, `amountUsdc` is the order's price (`'430.00'`) and no USDC
+ * moved. It has the keys a real event has. It is not a payment and nothing moved: the id starts `co_sample`,
+ * `livemode` is false, the transaction hash is zeros, and the token contracts and prices are made up.
+ *
+ * `overrides` work as in `samplePaidEvent`. The two holdings stay worth $430.00 whatever `amountUsdc` you give: pass
+ * your own `received` to change them (for example, an entry with no `priceUsd`, to see what your code does).
+ */
+export function sampleSharesPaidEvent(overrides: Partial<CheckoutPaidEvent['data']> = {}): CheckoutPaidEvent {
+  const share = (symbol: string, n: string, amountAtomic: string, amount: string, priceUsd: number, valueUsd: number, txHash: string): CheckoutReceived => ({ symbol, token: `0x${'0'.repeat(38)}${n}`, decimals: 18, amountAtomic, amount, chain: 'Robinhood Chain', chainId: 4663, txHash, priceUsd, priceAsOf: SAMPLE_AT, valueUsd, minedAt: SAMPLE_AT })
+  return sampleEvent(
+    'co_sample_shares',
+    'stock',
+    (txHash) => [share('AAPL', 'a1', '1203400000000004211', '1.2034', 230, 276.78, txHash), share('SPY', 'a2', '500000000000001877', '0.5000', 306.44, 153.22, txHash)],
+    overrides,
+  )
 }
 
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('')

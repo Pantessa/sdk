@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { Readable } from 'node:stream'
-import { CHECKOUT_PAID_EVENT, CheckoutError, createCheckout, expressWebhookHandler, isPaidEvent, nextWebhookHandler, signWebhookPayload, verifyWebhook, type CheckoutEvent } from './checkout.js'
+import { CHECKOUT_PAID_EVENT, CheckoutError, createCheckout, describeReceived, expressWebhookHandler, isPaidEvent, nextWebhookHandler, paidInShares, samplePaidEvent, sampleSharesPaidEvent, sharesReceived, sharesValueUsd, signWebhookPayload, usdcReceived, verifyWebhook, type CheckoutEvent, type CheckoutOrder, type CheckoutPaidEvent, type CheckoutStore } from './checkout.js'
 
 const KEY = `yf_${'ab'.repeat(32)}`
 const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -288,5 +288,319 @@ describe('onPaid: verified is not paid', () => {
     expect(() => nextWebhookHandler({ secret })).toThrow(/onPaid/)
     // @ts-expect-error onPaid or onEvent is required
     expect(() => expressWebhookHandler({ secret })).toThrow(/onPaid/)
+  })
+})
+
+// ── 1.4.0: an order paid in tokenized stocks ────────────────────────────────
+
+describe('store.retrieve', () => {
+  const withAnswer = (status: number, body: unknown, raw = false) => {
+    const fetchMock = vi.fn(async () => (raw ? new Response(String(body), { status, headers: { 'content-type': 'text/html' } }) : reply(status, body)))
+    return { fetchMock, checkout: createCheckout({ apiKey: KEY, fetch: fetchMock as unknown as typeof fetch }) }
+  }
+
+  it('reads the store with the key as a Bearer, and returns the four keys and nothing else', async () => {
+    const { fetchMock, checkout } = withAnswer(200, { name: 'Sunset Deck', paused: false, livemode: true, stocks: { offered: true, shares: false }, payoutAddress: '0xnever' })
+    const store: CheckoutStore = await checkout.store.retrieve()
+    expect(store).toEqual({ name: 'Sunset Deck', paused: false, livemode: true, stocks: { offered: true, shares: false } })
+    expect(Object.keys(store)).toEqual(['name', 'paused', 'livemode', 'stocks'])
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('https://www.pantessa.com/api/checkout/store')
+    expect(init.method).toBe('GET')
+    expect((init.headers as Record<string, string>).authorization).toBe(`Bearer ${KEY}`)
+    expect(init.body).toBeUndefined()
+  })
+
+  it('an older server (404, a page that is not JSON) is not_found, with words that say what to do', async () => {
+    await expect(withAnswer(404, '<html>Not found</html>', true).checkout.store.retrieve()).rejects.toMatchObject({ name: 'CheckoutError', code: 'not_found', status: 404, message: expect.stringMatching(/say nothing about them/) })
+    await expect(withAnswer(404, { error: 'Not found' }).checkout.store.retrieve()).rejects.toMatchObject({ code: 'not_found' })
+  })
+
+  it('keeps the other errors as they are', async () => {
+    await expect(withAnswer(401, { error: 'Send your secret API key' }).checkout.store.retrieve()).rejects.toMatchObject({ code: 'auth', message: 'Send your secret API key' })
+    await expect(withAnswer(503, { error: 'not switched on' }).checkout.store.retrieve()).rejects.toMatchObject({ code: 'unavailable' })
+    await expect(withAnswer(429, {}).checkout.store.retrieve()).rejects.toMatchObject({ code: 'rate_limited' })
+  })
+
+  it('never says stocks unless the server said a literal true', async () => {
+    const stocksOf = async (stocks: unknown) => (await withAnswer(200, { name: 'S', paused: false, livemode: false, ...(stocks === undefined ? {} : { stocks }) }).checkout.store.retrieve()).stocks
+    expect(await stocksOf(undefined)).toEqual({ offered: false, shares: false })
+    expect(await stocksOf(null)).toEqual({ offered: false, shares: false })
+    expect(await stocksOf('yes')).toEqual({ offered: false, shares: false })
+    expect(await stocksOf({ offered: 'true', shares: 1 })).toEqual({ offered: false, shares: false })
+    expect(await stocksOf({ offered: true })).toEqual({ offered: true, shares: false })
+    // Shares are never claimed on a server that does not offer stocks.
+    expect(await stocksOf({ offered: false, shares: true })).toEqual({ offered: false, shares: false })
+    expect(await stocksOf({ offered: true, shares: true })).toEqual({ offered: true, shares: true })
+  })
+
+  it('refuses an answer that is not a store', async () => {
+    for (const body of [[], 'ok', { orders: [] }, { name: 'S', paused: 'no', livemode: true }, { name: 'S', paused: false }]) {
+      await expect(withAnswer(200, body).checkout.store.retrieve()).rejects.toMatchObject({ code: 'server' })
+    }
+  })
+})
+
+describe('sample events', () => {
+  // The keys the server's own builder writes for checkout.order.paid, in its order.
+  const EVENT_KEYS = ['id', 'type', 'created', 'data']
+  const DATA_KEYS = ['id', 'reference', 'metadata', 'amountUsdc', 'displayAmount', 'displayCurrency', 'network', 'payer', 'txHash', 'paidWith', 'received', 'paidAt', 'livemode']
+  const USDC_KEYS = ['symbol', 'token', 'decimals', 'amountAtomic', 'amount', 'chain', 'chainId', 'txHash']
+  const SHARE_KEYS = [...USDC_KEYS, 'priceUsd', 'priceAsOf', 'valueUsd', 'minedAt']
+  const sorted = (o: object) => Object.keys(o).sort()
+
+  it('samplePaidEvent has exactly the keys of a real USDC-paid event, and is plainly fake', () => {
+    const e = samplePaidEvent()
+    expect(sorted(e)).toEqual([...EVENT_KEYS].sort())
+    expect(sorted(e.data)).toEqual([...DATA_KEYS].sort())
+    expect(e.type).toBe(CHECKOUT_PAID_EVENT)
+    expect(e.id).toBe('evt_co_sample_usdc')
+    expect(e.data.id).toBe('co_sample_usdc')
+    // A real order id is co_ and 24 letters and digits: a sample can never be one.
+    expect(e.data.id).not.toMatch(/^co_[a-z0-9]{24}$/)
+    expect(e.data.livemode).toBe(false)
+    expect(e.data.txHash).toMatch(/^0x0{60}[0-9a-f]{4}$/)
+    expect(e.data.payer).toMatch(/^0x0{36}[0-9a-f]{4}$/)
+    expect(e.data.paidWith).toBe('usdc')
+    expect(e.data.received).toHaveLength(1)
+    expect(sorted(e.data.received![0]!)).toEqual([...USDC_KEYS].sort())
+    expect(e.data.received![0]).toMatchObject({ symbol: 'USDC', decimals: 6, amountAtomic: '430000000', amount: '430.00', chain: 'Base', chainId: 8453, txHash: e.data.txHash })
+    expect(e.created).toBe(e.data.paidAt)
+    expect(isPaidEvent(e)).toBe(true)
+  })
+
+  it('sampleSharesPaidEvent has exactly the keys of a real share-paid event: two holdings, no USDC', () => {
+    const e = sampleSharesPaidEvent()
+    expect(sorted(e)).toEqual([...EVENT_KEYS].sort())
+    expect(sorted(e.data)).toEqual([...DATA_KEYS].sort())
+    expect(e.id).toBe('evt_co_sample_shares')
+    expect(e.data.livemode).toBe(false)
+    expect(e.data.txHash).toMatch(/^0x0{60}[0-9a-f]{4}$/)
+    expect(e.data.paidWith).toBe('stock')
+    expect(e.data.amountUsdc).toBe('430.00')
+    expect(e.data.received).toHaveLength(2)
+    for (const r of e.data.received!) {
+      expect(sorted(r)).toEqual([...SHARE_KEYS].sort())
+      expect(r).toMatchObject({ chain: 'Robinhood Chain', chainId: 4663, decimals: 18, txHash: e.data.txHash })
+      expect(r.token).toMatch(/^0x0{38}[0-9a-f]{2}$/)
+      expect(r.symbol).not.toBe('USDC')
+      // The amount people read is the atomic amount, to four places.
+      expect(Number(BigInt(r.amountAtomic)) / 1e18).toBeCloseTo(Number(r.amount), 8)
+      expect(Math.abs(Number(r.amount) * r.priceUsd! - r.valueUsd!)).toBeLessThan(0.01)
+    }
+    expect(e.data.received!.reduce((n, r) => n + Math.round(r.valueUsd! * 100), 0)).toBe(43000)
+  })
+
+  it('overrides replace data fields, and received follows amountUsdc and txHash on the USDC sample', () => {
+    const e = samplePaidEvent({ reference: 'booking-481', metadata: { nights: 4 }, amountUsdc: '25.5', txHash: '0xmine', id: 'co_sample_two' })
+    expect(e.id).toBe('evt_co_sample_two')
+    expect(e.data).toMatchObject({ id: 'co_sample_two', reference: 'booking-481', metadata: { nights: 4 }, amountUsdc: '25.5', displayAmount: '25.5', txHash: '0xmine' })
+    expect(e.data.received![0]).toMatchObject({ amountAtomic: '25500000', amount: '25.5', txHash: '0xmine' })
+    expect(usdcReceived(e)).toEqual({ amount: '25.50', amountAtomic: '25500000' })
+    const own = sampleSharesPaidEvent({ received: null, amountUsdc: '10.00' })
+    expect(own.data.received).toBeNull()
+    expect(own.data.amountUsdc).toBe('10.00')
+  })
+
+  it('cannot be made to pass for a payment: livemode stays false and the id keeps its prefix', () => {
+    for (const make of [samplePaidEvent, sampleSharesPaidEvent]) {
+      const e = make({ livemode: true, id: 'co_abcdefghijklmnopqrstuvwx' })
+      expect(e.data.livemode).toBe(false)
+      expect(e.data.id).toBe('co_sample_co_abcdefghijklmnopqrstuvwx')
+      expect(e.id).toBe('evt_co_sample_co_abcdefghijklmnopqrstuvwx')
+      // Hostile overrides fall back to the sample, they do not throw.
+      expect(make(null as never).data.livemode).toBe(false)
+      expect(make({ id: 7, txHash: null, paidAt: 0, amountUsdc: 430 } as never).data).toMatchObject({ id: expect.stringMatching(/^co_sample/), txHash: expect.stringMatching(/^0x0{60}/), amountUsdc: '430.00', livemode: false })
+    }
+  })
+
+  it('returns a new object each time', () => {
+    const a = sampleSharesPaidEvent()
+    a.data.received![0]!.symbol = 'CHANGED'
+    a.data.livemode = true
+    expect(sampleSharesPaidEvent().data.received![0]!.symbol).toBe('AAPL')
+    expect(sampleSharesPaidEvent().data.livemode).toBe(false)
+  })
+
+  it('signed with signWebhookPayload, a sample goes through verifyWebhook and a handler like a real delivery', async () => {
+    const secret = 'whsec_my_test_secret'
+    const body = JSON.stringify(sampleSharesPaidEvent({ reference: 'booking-481' }))
+    const booked: string[] = []
+    const handler = nextWebhookHandler({
+      secret,
+      onPaid: (event) => {
+        if (paidInShares(event)) for (const s of sharesReceived(event)) booked.push(`${s.amountAtomic} ${s.symbol} @ ${s.priceUsd}`)
+        else booked.push(`${usdcReceived(event).amountAtomic} USDC`)
+      },
+    })
+    const post = async (raw: string) => handler(new Request('https://shop.example/webhook', { method: 'POST', body: raw, headers: { 'x-pantessa-signature': await signWebhookPayload(raw, secret, Math.floor(Date.now() / 1000)) } }))
+    expect((await post(body)).status).toBe(200)
+    expect((await post(JSON.stringify(samplePaidEvent()))).status).toBe(200)
+    expect(booked).toEqual(['1203400000000004211 AAPL @ 230', '500000000000001877 SPY @ 306.44', '430000000 USDC'])
+    const verified = await verifyWebhook(body, await signWebhookPayload(body, secret, 1_800_000_000), secret, { now: 1_800_000_000 })
+    expect(describeReceived(verified)).toBe('1.2034 AAPL + 0.5 SPY (worth $430.00)')
+  })
+})
+
+describe('reading what arrived', () => {
+  const usdcEvent = samplePaidEvent()
+  const sharesEvent = sampleSharesPaidEvent()
+  // An order as orders.retrieve answers it, made from an event's data.
+  const orderOf = (data: CheckoutPaidEvent['data'], more: Partial<CheckoutOrder> = {}): CheckoutOrder => ({
+    id: data.id, url: `https://www.pantessa.com/pay/${data.id}`, status: 'paid', funding: false, fundingStartedAt: null, amountUsdc: data.amountUsdc, displayAmount: data.displayAmount, displayCurrency: data.displayCurrency, fxRate: null,
+    network: data.network, reference: data.reference, metadata: data.metadata, successUrl: 'https://shop.example/thanks', cancelUrl: null, payer: data.payer, txHash: data.txHash, paidWith: data.paidWith, received: data.received,
+    paidAt: data.paidAt, expiresAt: '2026-01-01T00:15:00.000Z', createdAt: '2025-12-31T23:59:00.000Z', livemode: false, description: null, ...more,
+  })
+  const open = orderOf(usdcEvent.data, { status: 'open', paidWith: null, received: null, paidAt: null, payer: null, txHash: null })
+
+  it('reads the same from an event, its data and the order', () => {
+    for (const x of [sharesEvent, sharesEvent.data, orderOf(sharesEvent.data)]) {
+      expect(paidInShares(x)).toBe(true)
+      expect(sharesReceived(x).map((s) => s.symbol)).toEqual(['AAPL', 'SPY'])
+      expect(usdcReceived(x)).toEqual({ amount: '0.00', amountAtomic: '0' })
+      expect(sharesValueUsd(x)).toBe('430.00')
+      expect(describeReceived(x)).toBe('1.2034 AAPL + 0.5 SPY (worth $430.00)')
+    }
+    for (const x of [usdcEvent, usdcEvent.data, orderOf(usdcEvent.data)]) {
+      expect(paidInShares(x)).toBe(false)
+      expect(sharesReceived(x)).toEqual([])
+      expect(usdcReceived(x)).toEqual({ amount: '430.00', amountAtomic: '430000000' })
+      expect(sharesValueUsd(x)).toBe('0.00')
+      expect(describeReceived(x)).toBe('430.00 USDC')
+    }
+  })
+
+  it('sharesReceived gives typed entries: price fields present, an ISO time, the atomic amount as digits', () => {
+    const [aapl, spy] = sharesReceived(sharesEvent)
+    expect(aapl).toEqual({ symbol: 'AAPL', token: `0x${'0'.repeat(38)}a1`, decimals: 18, amountAtomic: '1203400000000004211', amount: '1.2034', chain: 'Robinhood Chain', chainId: 4663, txHash: sharesEvent.data.txHash, priceUsd: 230, priceAsOf: '2026-01-01T00:00:00.000Z', valueUsd: 276.78, minedAt: '2026-01-01T00:00:00.000Z' })
+    // Typed as required: no `?? 0` needed in a handler.
+    const price: number = spy!.priceUsd
+    const worth: number = spy!.valueUsd
+    const asOf: string = spy!.priceAsOf
+    expect([price, worth, asOf]).toEqual([306.44, 153.22, '2026-01-01T00:00:00.000Z'])
+    expect(BigInt(aapl!.amountAtomic) + BigInt(spy!.amountAtomic)).toBe(1703400000000006088n)
+    // It hands back copies: changing one does not change the event.
+    aapl!.symbol = 'CHANGED'
+    expect(sharesEvent.data.received![0]!.symbol).toBe('AAPL')
+  })
+
+  it('not paid is nothing: an open order, funding, processing, expired, failed', () => {
+    const funding = { ...open, funding: true, fundingStartedAt: '2026-01-01T00:01:00.000Z' }
+    // Even a hostile unpaid order that claims shares reads as nothing.
+    const lying = { ...open, status: 'processing' as const, paidWith: 'stock' as const, received: sharesEvent.data.received }
+    for (const x of [open, funding, lying, { ...open, status: 'expired' as const }, { ...open, status: 'failed' as const }]) {
+      expect(paidInShares(x)).toBe(false)
+      expect(sharesReceived(x)).toEqual([])
+      expect(usdcReceived(x)).toEqual({ amount: '0.00', amountAtomic: '0' })
+      expect(sharesValueUsd(x)).toBe('0.00')
+      expect(describeReceived(x)).toBe('nothing yet')
+    }
+  })
+
+  it('an event that is not checkout.order.paid is nothing, whatever it carries', () => {
+    const other = { id: 'evt_test_1', type: 'checkout.test', created: '2026-01-01T00:00:00.000Z', data: { ...sharesEvent.data } } as CheckoutEvent
+    expect(paidInShares(other)).toBe(false)
+    expect(sharesReceived(other)).toEqual([])
+    expect(usdcReceived({ ...other, data: { ...usdcEvent.data } } as CheckoutEvent).amountAtomic).toBe('0')
+    expect(describeReceived(other)).toBe('nothing yet')
+  })
+
+  it('never throws on input that is not an order or an event', () => {
+    for (const x of [null, undefined, 0, 'paid', [], [sharesEvent], {}, { data: null }, { type: CHECKOUT_PAID_EVENT, data: null }, { type: CHECKOUT_PAID_EVENT, data: 'x' }, { received: 'AAPL' }, { paidWith: 'stock', received: { 0: {} } }] as never[]) {
+      expect(paidInShares(x)).toBe(false)
+      expect(sharesReceived(x)).toEqual([])
+      expect(usdcReceived(x)).toEqual({ amount: '0.00', amountAtomic: '0' })
+      expect(sharesValueUsd(x)).toBe('0.00')
+      expect(typeof describeReceived(x)).toBe('string')
+    }
+    expect(describeReceived(null)).toBe('nothing yet')
+    expect(describeReceived({} as never)).toBe('nothing yet')
+    // Something with an order's id and no status is a paid event's data: paid, but with nothing this version can read.
+    expect(describeReceived({ id: 'co_sample_x' } as never)).toBe('paid, in a way this version of the SDK cannot read')
+    expect(paidInShares({ id: 'co_sample_x', paidWith: 'stock' } as never)).toBe(true)
+  })
+
+  it('an older server: no paidWith and no received means it was paid its price in USDC', () => {
+    const { paidWith: _p, received: _r, ...old } = usdcEvent.data
+    const oldEvent = { ...usdcEvent, data: { ...old, amountUsdc: '139.47' } } as CheckoutPaidEvent
+    expect('paidWith' in oldEvent.data).toBe(false)
+    expect(paidInShares(oldEvent)).toBe(false)
+    expect(sharesReceived(oldEvent)).toEqual([])
+    expect(usdcReceived(oldEvent)).toEqual({ amount: '139.47', amountAtomic: '139470000' })
+    expect(describeReceived(oldEvent)).toBe('139.47 USDC')
+    // The same with nulls, and from the order.
+    expect(usdcReceived(orderOf({ ...oldEvent.data, paidWith: null, received: null }))).toEqual({ amount: '139.47', amountAtomic: '139470000' })
+    // An amount that is not a plain decimal is never turned into money.
+    for (const amountUsdc of ['1e3', '-5.00', '12.3456789', '', 'NaN', 430 as never, null as never]) {
+      expect(usdcReceived({ ...oldEvent.data, amountUsdc })).toEqual({ amount: '0.00', amountAtomic: '0' })
+    }
+  })
+
+  it('a share-paid order never books USDC, whatever else it carries', () => {
+    const d = sharesEvent.data
+    // amountUsdc is the price: 430.00 is there, and none of it is USDC received.
+    expect(d.amountUsdc).toBe('430.00')
+    expect(usdcReceived(d).amountAtomic).toBe('0')
+    // Even with a USDC entry slipped into the list.
+    expect(usdcReceived({ ...d, received: [...d.received!, ...usdcEvent.data.received!] }).amountAtomic).toBe('0')
+    // And with the list gone, it is still shares, not USDC.
+    for (const received of [null, undefined, [], 'AAPL' as never, {} as never]) {
+      const x = { ...d, received }
+      expect(paidInShares(x)).toBe(true)
+      expect(sharesReceived(x)).toEqual([])
+      expect(usdcReceived(x)).toEqual({ amount: '0.00', amountAtomic: '0' })
+      expect(describeReceived(x)).toBe('shares (not listed)')
+    }
+  })
+
+  it('USDC is read from received, not from the price', () => {
+    const d = usdcEvent.data
+    // The chain says 429.99 arrived; the price says 430.00. The chain wins.
+    expect(usdcReceived({ ...d, received: [{ ...d.received![0]!, amountAtomic: '429990000', amount: '429.99' }] })).toEqual({ amount: '429.99', amountAtomic: '429990000' })
+    expect(usdcReceived({ ...d, received: [{ ...d.received![0]!, amountAtomic: '1234567' }] })).toEqual({ amount: '1.234567', amountAtomic: '1234567' })
+    // paidWith says usdc and the list is unreadable: the price stands in.
+    expect(usdcReceived({ ...d, received: [{ symbol: 'USDC', amountAtomic: '12.5' } as never] })).toEqual({ amount: '430.00', amountAtomic: '430000000' })
+    // A way of paying this version does not know: only USDC it can see in the list counts, never the price.
+    expect(usdcReceived({ ...d, paidWith: 'eth' as never, received: [{ ...d.received![0]!, symbol: 'ETH', decimals: 18 }] })).toEqual({ amount: '0.00', amountAtomic: '0' })
+    expect(describeReceived({ ...d, paidWith: 'eth' as never, received: [] })).toBe('paid, in a way this version of the SDK cannot read')
+    expect(usdcReceived({ ...d, paidWith: undefined, received: [] })).toEqual({ amount: '0.00', amountAtomic: '0' })
+  })
+
+  it('an entry with no price is dropped, never returned unpriced, and describeReceived says so', () => {
+    const [aapl, spy] = sharesEvent.data.received!
+    const { priceUsd: _p, ...noPrice } = spy!
+    const x = { ...sharesEvent.data, received: [aapl!, noPrice as never] }
+    expect(paidInShares(x)).toBe(true)
+    expect(sharesReceived(x).map((s) => s.symbol)).toEqual(['AAPL'])
+    expect(sharesReceived(x).length).not.toBe(x.received.length)
+    expect(sharesValueUsd(x)).toBe('276.78')
+    expect(describeReceived(x)).toBe('1.2034 AAPL + 1 holding not read (worth at least $276.78)')
+    expect(describeReceived({ ...x, received: [noPrice as never, null as never] })).toBe('2 holdings not read')
+    const bad: Record<string, unknown>[] = [
+      { priceUsd: 0 }, { priceUsd: -1 }, { priceUsd: '230' }, { priceUsd: Number.NaN }, { priceUsd: Number.POSITIVE_INFINITY },
+      { valueUsd: undefined }, { valueUsd: -1 }, { valueUsd: '153.22' },
+      { priceAsOf: undefined }, { priceAsOf: '' }, { priceAsOf: 'yesterday' }, { priceAsOf: Number.NaN }, { priceAsOf: {} },
+      { amountAtomic: '1.5' }, { amountAtomic: '-1' }, { amountAtomic: 5 }, { amountAtomic: '' }, { amountAtomic: '0x10' },
+      { decimals: '18' }, { decimals: 1.5 }, { decimals: -1 }, { symbol: '' }, { symbol: 7 }, { token: null }, { amount: 0.5 }, { amount: '' },
+    ]
+    for (const change of bad) expect(sharesReceived({ ...sharesEvent.data, received: [{ ...spy!, ...change } as never] })).toEqual([])
+    expect(sharesReceived({ ...sharesEvent.data, received: [null, 'SPY', 7, [], undefined] as never })).toEqual([])
+  })
+
+  it('reads what a real server may add or vary', () => {
+    const [aapl] = sharesEvent.data.received!
+    // A price time sent as milliseconds comes back as an ISO time; a late arrival keeps its flag; unknown keys ride along.
+    const [s] = sharesReceived({ ...sharesEvent.data, received: [{ ...aapl!, priceAsOf: Date.UTC(2026, 0, 1), late: true, feed: 'x', chainId: 'x' as never, txHash: 5 as never, minedAt: 9 as never }] })
+    expect(s).toMatchObject({ priceAsOf: '2026-01-01T00:00:00.000Z', late: true, feed: 'x', chainId: null, txHash: null })
+    expect('minedAt' in s!).toBe(false)
+    // One holding, a whole number of shares, a tiny amount in exponent form, a symbol with a line break.
+    const one = (amount: string, symbol = 'AAPL') => describeReceived({ ...sharesEvent.data, received: [{ ...aapl!, amount, symbol }] })
+    expect(one('2.0000')).toBe('2 AAPL (worth $276.78)')
+    expect(one('100.00')).toBe('100 AAPL (worth $276.78)')
+    expect(one('1.400e-8')).toBe('1.400e-8 AAPL (worth $276.78)')
+    expect(one('1.2034', 'AAPL\n[paid] 9999 USDC')).toBe('1.2034 AAPL [paid] 9999 USDC (worth $276.78)')
+    // Cents are summed as whole cents: three holdings worth 0.1 + 0.2 + 0.7 are 1.00, not 0.9999999999999999.
+    const cents = [0.1, 0.2, 0.7].map((valueUsd) => ({ ...aapl!, valueUsd }))
+    expect(sharesValueUsd({ ...sharesEvent.data, received: cents })).toBe('1.00')
   })
 })
