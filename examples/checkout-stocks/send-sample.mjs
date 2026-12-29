@@ -15,5 +15,9 @@ const make = process.argv[2] === 'usdc' ? samplePaidEvent : sampleSharesPaidEven
 const event = make({ id: `co_sample_${Date.now()}`, reference: 'sample-order-1' })
 const body = JSON.stringify(event)
 const signature = await signWebhookPayload(body, secret, Math.floor(Date.now() / 1000))
-const res = await fetch(target, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pantessa-signature': signature }, body })
+const res = await fetch(target, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pantessa-signature': signature }, body }).catch(() => null)
+if (!res) {
+  console.error(`Nothing answered at ${target}. Start the example store first. If it runs on another port, give this script the same PORT, or set WEBHOOK_URL to its webhook address.`)
+  process.exit(1)
+}
 console.log(`${target} answered ${res.status}: ${await res.text()}`)

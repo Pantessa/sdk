@@ -62,7 +62,13 @@ PANTESSA_WEBHOOK_SECRET=whsec_... node examples/checkout-stocks/send-sample.mjs 
 PANTESSA_WEBHOOK_SECRET=whsec_... node examples/checkout-stocks/send-sample.mjs usdc
 ```
 
-The store prints, for the first:
+It posts to `http://localhost:4242/webhook`. If you started the store with
+another `PORT`, give this script the same `PORT`; or set `WEBHOOK_URL` to the
+store's full webhook address.
+
+The script prints the store's answer (`200` and `{"received":true}`; `400` when
+the secret is not the store's). The store prints, for the first, this line and
+under it a `booked:` line with what it recorded:
 
 ```
 PAID co_sample_… (sample-order-1): 1.2034 AAPL + 0.5 SPY (worth $430.00) [test order]

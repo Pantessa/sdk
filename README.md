@@ -449,8 +449,9 @@ const label = store.stocks.shares
   server offers it).
 
 `store.retrieve()` needs a server that has this read. One that does not
-answers 404, and the call throws `CheckoutError` with `code: 'not_found'`.
-Then nothing is known: say nothing about stocks. The other errors are the ones
+answers 404, or a web page in place of JSON, and either way the call throws
+`CheckoutError` with `code: 'not_found'`. Then nothing is known: say nothing
+about stocks. The other errors are the ones
 `orders` gives (`auth`, `unavailable`, `network`). The answer never holds your
 payout address, a key or a secret. It is one small read: keep the answer for a
 minute or so instead of asking on every page view.
@@ -811,7 +812,7 @@ with an explicit `targetOrigin` (never `'*'`).
 ### `pantessa/checkout`
 
 - `createCheckout({ apiKey, baseUrl?, fetch? })` — `orders.create(input)` (`amount`, `currency`, `successUrl`, optional `cancelUrl`, `reference`, `metadata`, `description`, `expiresInSeconds`) → `{ id, url, amountUsdc, expiresAt, status, livemode }`; `orders.retrieve(id)`; `orders.list({ status?, since?, limit? })`.
-- `checkout.store.retrieve()` → `CheckoutStore`: `{ name, paused, livemode, stocks: { offered, shares } }`. Your store as the server knows it, so a site can label its own button truthfully. Needs a server that has the read; otherwise it throws `CheckoutError` with code `not_found`. Only a literal `true` from the server reads as true.
+- `checkout.store.retrieve()` → `CheckoutStore`: `{ name, paused, livemode, stocks: { offered, shares } }`. Your store as the server knows it, so a site can label its own button truthfully. Needs a server that has the read; otherwise (a 404, or a web page in place of JSON) it throws `CheckoutError` with code `not_found`. Only a literal `true` from the server reads as true.
 - `verifyWebhook(rawBody, signatureHeader, secret, { toleranceSeconds? })` — verifies `X-Pantessa-Signature` against the raw body and returns the event (`CheckoutEvent`); throws `CheckoutError('signature')`. An event type it does not know is returned, not refused. `isPaidEvent(event)` narrows to `checkout.order.paid`.
 - `nextWebhookHandler({ secret, onPaid, onEvent? })` / `expressWebhookHandler({ secret, onPaid, onEvent? })` — route handlers that read the raw body and verify. `onPaid` runs for `checkout.order.paid` only, with the narrowed event. `onEvent` is the optional catch-all: with `onPaid` it gets every other verified type; alone it gets every verified type, paid included. One of the two is required. 400 unverified (nothing runs), 500 when a callback throws so the delivery is retried, 200 otherwise.
 - `signWebhookPayload(rawBody, secret, timestamp)` — the same signature, for your own tests.

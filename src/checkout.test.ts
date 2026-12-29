@@ -316,6 +316,15 @@ describe('store.retrieve', () => {
     await expect(withAnswer(404, { error: 'Not found' }).checkout.store.retrieve()).rejects.toMatchObject({ code: 'not_found' })
   })
 
+  it('a server that answers the address with a web page and status 200 is not_found too, never a store and never "invalid"', async () => {
+    const page = '<!DOCTYPE html><html><head><title>Page not found</title></head><body>Not found</body></html>'
+    await expect(withAnswer(200, page, true).checkout.store.retrieve()).rejects.toMatchObject({ name: 'CheckoutError', code: 'not_found', status: 200, message: expect.stringMatching(/a page that is not JSON.*say nothing about them/) })
+    await expect(withAnswer(200, '', true).checkout.store.retrieve()).rejects.toMatchObject({ code: 'not_found' })
+    // Only for this read, and only for a 2xx: a 400 stays what it was, and orders keep their own errors.
+    await expect(withAnswer(400, '<html>Bad request</html>', true).checkout.store.retrieve()).rejects.toMatchObject({ code: 'invalid', status: 400 })
+    await expect(withAnswer(200, page, true).checkout.orders.retrieve('co_x')).rejects.toMatchObject({ code: 'invalid', status: 200 })
+  })
+
   it('keeps the other errors as they are', async () => {
     await expect(withAnswer(401, { error: 'Send your secret API key' }).checkout.store.retrieve()).rejects.toMatchObject({ code: 'auth', message: 'Send your secret API key' })
     await expect(withAnswer(503, { error: 'not switched on' }).checkout.store.retrieve()).rejects.toMatchObject({ code: 'unavailable' })

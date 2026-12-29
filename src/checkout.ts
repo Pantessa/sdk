@@ -287,9 +287,9 @@ export interface Checkout {
      * Ask the server about your own store, so your site can label its own button truthfully: say "tokenized stocks"
      * only when `stocks.offered` is true, and "we receive the shares" only when `stocks.shares` is true.
      *
-     * Needs a server that has this read. An older one answers 404, and this throws `CheckoutError` with code
-     * `not_found`: then nothing is known, so say nothing about stocks. An answer that is not a store throws code
-     * `server`. A missing or malformed `stocks` reads as `{ offered: false, shares: false }`, never as true.
+     * Needs a server that has this read. An older one answers 404, or a web page with status 200 where a host
+     * serves its "not found" page that way, and this throws `CheckoutError` with code `not_found` either way: then
+     * nothing is known, so say nothing about stocks. A JSON answer that is not a store throws code `server`. A missing or malformed `stocks` reads as `{ offered: false, shares: false }`, never as true.
      */
     retrieve(): Promise<CheckoutStore>
   }
@@ -332,6 +332,11 @@ export function createCheckout(options: CheckoutOptions): Checkout {
           raw = await call<unknown>('GET', '/api/checkout/store')
         } catch (err) {
           if (err instanceof CheckoutError && err.code === 'not_found') throw new CheckoutError('not_found', 'This server cannot describe your store yet (GET /api/checkout/store answered 404). Nothing is known about stocks: say nothing about them.', 404, err)
+          // A 2xx answer that is not JSON at all is a page, not this read: some hosts serve their "not found" page with
+          // status 200. It is the same case as the 404 above, and it must never read as a store.
+          if (err instanceof CheckoutError && err.code === 'invalid' && typeof err.status === 'number' && err.status >= 200 && err.status < 300) {
+            throw new CheckoutError('not_found', `This server cannot describe your store yet (GET /api/checkout/store answered ${err.status} with a page that is not JSON). Nothing is known about stocks: say nothing about them.`, err.status, err)
+          }
           throw err
         }
         const s = raw as { name?: unknown; paused?: unknown; livemode?: unknown; stocks?: { offered?: unknown; shares?: unknown } | null }

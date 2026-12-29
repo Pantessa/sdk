@@ -14,6 +14,9 @@
     livemode, stocks: { offered, shares } }`, so a site can label its own
     button truthfully. It needs a server that has the read: one that does not
     answers 404 and the call throws `CheckoutError` with code `not_found`.
+    A host that serves its "not found" page with status 200 reads the same
+    way: a 2xx answer that is not JSON is `not_found` for this read, never a
+    store and never `invalid`.
     Only a literal `true` from the server reads as true.
   - `paidInShares(x)`, `sharesReceived(x)`, `sharesValueUsd(x)`,
     `usdcReceived(x)` and `describeReceived(x)` read what arrived from an
