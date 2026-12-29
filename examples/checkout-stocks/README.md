@@ -6,7 +6,8 @@ One file, plain Node `http`, no framework. It:
    button says only what is true;
 2. makes an order with `PANTESSA_API_KEY` and prints the pay URL;
 3. verifies the webhook with `verifyWebhook` (raw body first), handles each
-   event id once, and acts on a paid order only;
+   event id once, acts on a paid order only, and does nothing for a sample
+   event (its order id starts `co_sample`);
 4. branches on `paidInShares(event)`: it books the shares that arrived
    (`sharesReceived`), or the USDC that arrived (`usdcReceived`), never the
    order's price;
@@ -67,20 +68,26 @@ another `PORT`, give this script the same `PORT`; or set `WEBHOOK_URL` to the
 store's full webhook address.
 
 The script prints the store's answer (`200` and `{"received":true}`; `400` when
-the secret is not the store's). The store prints, for the first, this line and
-under it a `booked:` line with what it recorded:
+the secret is not the store's). The store verifies the sample, reads it, and
+does nothing with it. It prints, for the first:
 
 ```
-PAID co_sample_… (sample-order-1): 1.2034 AAPL + 0.5 SPY (worth $430.00) [test order]
+SAMPLE co_sample_… (sample-order-1): 1.2034 AAPL + 0.5 SPY (worth $430.00). Not a payment: nothing shipped, nothing booked.
 ```
 
 A sample tests your code and nothing else. It is not a payment: nothing moved
-on any chain, its id starts `co_sample`, its `livemode` is false, and
-`orders.retrieve` does not know it.
+on any chain, its id starts `co_sample`, and `orders.retrieve` does not know
+it. The store tells a sample by that id and skips it before it books or
+ships, so a signed sample posted at a deployed store does nothing. For a real
+paid order the store prints `PAID …` and a `booked:` line with what it
+recorded.
 
 ## What to copy into your own store
 
 - Verify before you parse, and fulfil on `checkout.order.paid` only.
+- Fulfil only an order your own system made: look its id up in your own
+  records before you ship. Skip a sample (`co_sample…`) first. `livemode` is
+  not that check: it marks an order made in a test run or on a test server.
 - Fulfil the same way however it was paid. Paid is paid.
 - `funding: true` on an order is not paid. The buyer is selling holdings for
   USDC in their own wallet; the status stays `open`.

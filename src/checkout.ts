@@ -370,8 +370,9 @@ function paidOf(x: unknown): Rec | null {
     d = d.data
   }
   // An order carries its status. The paid event's data carries none (it is only ever sent for a paid order), so there
-  // the order's id is what says "this is one".
-  if (d.status === undefined ? typeof d.id !== 'string' : d.status !== 'paid') return null
+  // the order's id together with the time it was paid says "this is one". An id alone does not: a store's own row, a
+  // pay link or the data of another event type has an id too, and none of them is a payment.
+  if (d.status === undefined ? typeof d.id !== 'string' || typeof d.paidAt !== 'string' || d.paidAt === '' : d.status !== 'paid') return null
   return d
 }
 

@@ -408,14 +408,17 @@ helpers below need `pantessa` 1.4.0 or later.)
 |---|---|---|
 | Who switches it on | Nobody in your store. The server offers it or it does not. | Your store opts in: "Accept stock tokens as they are" on [pantessa.com/dashboard/checkout](https://www.pantessa.com/dashboard/checkout). |
 | What the buyer does | Sells just enough of a holding for USDC, in their own wallet, then pays as usual. | Sends the shares themselves: one holding, or up to four together in one transaction. Nothing is sold. |
+| What the buyer needs | The tokens in their own wallet, and a few cents of ETH on Robinhood Chain for the sale's transactions. | The tokens in their own wallet, and a few cents of ETH on Robinhood Chain for the transfer. |
 | What you receive | USDC on Base, at your payout address. | The shares, at the same payout address, on Robinhood Chain. No USDC. |
 | `paidWith` | `usdc` | `stock` |
 | `received` | One USDC entry. | One entry per holding, each with `priceUsd`, `priceAsOf` and `valueUsd`. |
 
 Pantessa never holds the money or the shares: they go from the buyer's wallet
-to your payout address.
+to your payout address. Both ways need a little ETH on Robinhood Chain in the
+buyer's wallet: a few cents, and under a dollar is plenty. A buyer without it
+can still pay with USDC.
 
-Three rules cover it:
+Four rules cover it:
 
 1. **Fulfil the same way.** Paid is paid: `status: 'paid'` on the order, or
    the `checkout.order.paid` event. Ship the goods either way.
@@ -426,6 +429,10 @@ Three rules cover it:
    dollars on every order. When shares arrived, no USDC moved. Read `received`
    with the helpers below, and do sums on `amountAtomic` (a string of digits)
    with `BigInt`, never on floats.
+4. **Fulfil only an order your own system made.** Look the order's `id` (or
+   your `reference`) up in your own records before you ship. `livemode` is not
+   that check: it marks an order made in a test run or on a test server, and
+   no more.
 
 #### Ask your store what it takes
 
@@ -459,35 +466,48 @@ minute or so instead of asking on every page view.
 #### A handler that branches on `paidInShares`
 
 ```ts
-import { describeReceived, nextWebhookHandler, paidInShares, sharesReceived, usdcReceived } from 'pantessa/checkout'
+// lib/record-arrival.ts: write down what ARRIVED for a paid order. Your tests call this one directly.
+import { paidInShares, sharesReceived, usdcReceived, type CheckoutPaidEvent } from 'pantessa/checkout'
+
+export async function recordArrival(event: CheckoutPaidEvent): Promise<void> {
+  const order = event.data
+  if (paidInShares(event)) {
+    // Shares arrived at your payout address on Robinhood Chain. No USDC moved.
+    for (const share of sharesReceived(event)) {
+      await books.addShares({
+        order: order.id,
+        symbol: share.symbol,
+        token: share.token, // the token contract
+        amountAtomic: share.amountAtomic, // digits; divide by 10 ** share.decimals
+        decimals: share.decimals,
+        priceUsd: share.priceUsd, // the price the server read when it priced the payment
+        priceAsOf: share.priceAsOf,
+        valueUsd: share.valueUsd, // what they were worth at that price; it moves with the market afterwards
+        txHash: share.txHash,
+      })
+    }
+  } else {
+    // USDC arrived: the buyer paid USDC, or sold something for USDC first.
+    await books.addUsdc({ order: order.id, amountAtomic: usdcReceived(event).amountAtomic, txHash: order.txHash })
+  }
+}
+```
+
+```ts
+// app/api/pantessa/webhook/route.ts
+import { describeReceived, nextWebhookHandler } from 'pantessa/checkout'
+import { recordArrival } from '@/lib/record-arrival'
 
 export const POST = nextWebhookHandler({
   secret: process.env.PANTESSA_WEBHOOK_SECRET,
   onPaid: async (event) => {
     const order = event.data
+    // A sample event is not a payment: its order id starts co_sample. Answer 200; ship nothing, record nothing.
+    if (order.id.startsWith('co_sample')) return
     if (await alreadyHandled(event.id)) return // a delivery is retried with the same id
 
-    if (paidInShares(event)) {
-      // Shares arrived at your payout address on Robinhood Chain. No USDC moved.
-      for (const share of sharesReceived(event)) {
-        await books.addShares({
-          order: order.id,
-          symbol: share.symbol,
-          token: share.token, // the token contract
-          amountAtomic: share.amountAtomic, // digits; divide by 10 ** share.decimals
-          decimals: share.decimals,
-          priceUsd: share.priceUsd, // the price the server read when it priced the payment
-          priceAsOf: share.priceAsOf,
-          valueUsd: share.valueUsd, // what they were worth at that price; it moves with the market afterwards
-          txHash: share.txHash,
-        })
-      }
-    } else {
-      // USDC arrived: the buyer paid USDC, or sold something for USDC first.
-      await books.addUsdc({ order: order.id, amountAtomic: usdcReceived(event).amountAtomic, txHash: order.txHash })
-    }
-
-    await fulfil(order.reference) // the same either way
+    await recordArrival(event)
+    await fulfil(order.id, order.reference) // the same either way; it ships only an order your own records know
     console.log(`order ${order.id} paid: ${describeReceived(event)}`)
     // "… paid: 430.00 USDC"  or  "… paid: 1.2034 AAPL + 0.5 SPY (worth $430.00)"
   },
@@ -518,40 +538,47 @@ would hold up an order that is paid.
 #### Test your handler
 
 `samplePaidEvent()` and `sampleSharesPaidEvent()` return an event with the
-keys a real one has. Sign one with your test secret and post it at your own
-handler:
+keys a real one has. Hand one to your recording code, and post one, signed
+with your test secret, at your own handler:
 
 ```ts
 import { expect, it } from 'vitest'
 import { samplePaidEvent, sampleSharesPaidEvent, signWebhookPayload } from 'pantessa/checkout'
+import { recordArrival } from '@/lib/record-arrival'
 import { POST } from './route'
 
-const deliver = async (event: unknown) => {
-  const body = JSON.stringify(event)
-  const signature = await signWebhookPayload(body, process.env.PANTESSA_WEBHOOK_SECRET!, Math.floor(Date.now() / 1000))
-  return POST(new Request('https://shop.example/api/pantessa/webhook', { method: 'POST', body, headers: { 'x-pantessa-signature': signature } }))
-}
-
 it('books shares, and no USDC, for an order paid in shares', async () => {
-  const res = await deliver(sampleSharesPaidEvent({ reference: 'booking-481' }))
-  expect(res.status).toBe(200)
-  expect(await books.sharesFor('booking-481')).toHaveLength(2) // two holdings
-  expect(await books.usdcFor('booking-481')).toBe(0n) // the price was 430.00; no USDC arrived
+  const event = sampleSharesPaidEvent()
+  await recordArrival(event)
+  expect(await books.sharesFor(event.data.id)).toHaveLength(2) // two holdings
+  expect(await books.usdcFor(event.data.id)).toBe(0n) // the price was 430.00; no USDC arrived
 })
 
 it('books USDC for an order paid in USDC', async () => {
-  await deliver(samplePaidEvent({ reference: 'booking-482', amountUsdc: '120.00' }))
-  expect(await books.usdcFor('booking-482')).toBe(120_000_000n)
+  const event = samplePaidEvent({ amountUsdc: '120.00' })
+  await recordArrival(event)
+  expect(await books.usdcFor(event.data.id)).toBe(120_000_000n)
+})
+
+it('the handler verifies a signed sample, answers 200, and ships and records nothing for it', async () => {
+  const event = sampleSharesPaidEvent({ id: 'co_sample_handler' })
+  const body = JSON.stringify(event)
+  const signature = await signWebhookPayload(body, process.env.PANTESSA_WEBHOOK_SECRET!, Math.floor(Date.now() / 1000))
+  const res = await POST(new Request('https://shop.example/api/pantessa/webhook', { method: 'POST', body, headers: { 'x-pantessa-signature': signature } }))
+  expect(res.status).toBe(200)
+  expect(await books.sharesFor(event.data.id)).toHaveLength(0)
 })
 ```
 
-A sample is for your own tests of your own handler. It is not a payment and
-nothing moved: its id starts `co_sample`, its `livemode` is always false, its
-transaction hash is zeros, and the share tokens and prices in it are made up.
-`orders.retrieve` does not know it and throws `not_found`, so a handler that
-reads the order back has to skip that for a sample. A handler should not ship
-anything for an event whose `livemode` is false. The samples test your code;
-they do not show a buyer paying. A runnable store that does all of the above in one file
+A sample is for your own tests of your own code. It is not a payment and
+nothing moved: its id starts `co_sample`, its transaction hash is made up
+(zeros that end `fa4e`), and the share tokens and prices in it are made up.
+`orders.retrieve` does not know it and throws `not_found`. Tell a sample by
+its id, as the handler above does, and skip it before you ship or record
+anything: a signed sample posted at a deployed handler must do nothing. Do
+not use `livemode` for that. It marks an order made in a test run or on a
+test server, and it is not a test for "no payment arrived". The samples test
+your code; they do not show a buyer paying. A runnable store that does all of the above in one file
 is in [`examples/checkout-stocks`](https://github.com/Pantessa/sdk/tree/main/examples/checkout-stocks).
 
 What is not here: there is no sandbox for share payments and there are no
@@ -822,7 +849,7 @@ with an explicit `targetOrigin` (never `'*'`).
   - `sharesValueUsd(x)` → `string`: what those shares were worth when the server priced them (`'430.00'`); `'0.00'` when none arrived.
   - `usdcReceived(x)` → `CheckoutUsdcReceived`: `{ amount: '430.00', amountAtomic: '430000000' }`; zeros when no USDC arrived (paid in shares, or not paid). Book this, not `amountUsdc`.
   - `describeReceived(x)` → `string`: `'430.00 USDC'`, `'1.2034 AAPL + 0.5 SPY (worth $430.00)'`, or `'nothing yet'`. For a log line or an email, never for sums.
-- `samplePaidEvent(overrides?)` / `sampleSharesPaidEvent(overrides?)` → `CheckoutPaidEvent`: a USDC-paid event and a share-paid one (two holdings), for your own tests of your own handler. `overrides` replace fields of `data`. Never a payment: the id starts `co_sample` and `livemode` is false whatever you pass.
+- `samplePaidEvent(overrides?)` / `sampleSharesPaidEvent(overrides?)` → `CheckoutPaidEvent`: a USDC-paid event and a share-paid one (two holdings), for your own tests of your own code. `overrides` replace fields of `data`. Never a payment: the id starts `co_sample` whatever you pass, and that id is how a handler tells a sample.
 - `CheckoutError` (`code`: `network` / `auth` / `invalid` / `not_found` / `rate_limited` / `unavailable` / `server` / `signature`), `CHECKOUT_PAID_EVENT`, `CHECKOUT_DEFAULT_BASE_URL`.
 
 ### Helpers

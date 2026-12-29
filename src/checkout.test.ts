@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { createHmac } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { Readable } from 'node:stream'
@@ -524,9 +525,31 @@ describe('reading what arrived', () => {
     }
     expect(describeReceived(null)).toBe('nothing yet')
     expect(describeReceived({} as never)).toBe('nothing yet')
-    // Something with an order's id and no status is a paid event's data: paid, but with nothing this version can read.
-    expect(describeReceived({ id: 'co_sample_x' } as never)).toBe('paid, in a way this version of the SDK cannot read')
-    expect(paidInShares({ id: 'co_sample_x', paidWith: 'stock' } as never)).toBe(true)
+    // Something with an order's id, the time it was paid and no status is a paid event's data: paid, but with nothing
+    // this version can read.
+    expect(describeReceived({ id: 'co_sample_x', paidAt: '2026-01-01T00:00:00.000Z' } as never)).toBe('paid, in a way this version of the SDK cannot read')
+    expect(paidInShares({ id: 'co_sample_x', paidAt: '2026-01-01T00:00:00.000Z', paidWith: 'stock' } as never)).toBe(true)
+  })
+
+  it('an object with an id and no status is not a payment unless it says when it was paid', () => {
+    // A store's own row, or data handed over without its event: an id and a price are not money that arrived.
+    expect(usdcReceived({ id: 'co_x', amountUsdc: '430.00' } as never)).toEqual({ amount: '0.00', amountAtomic: '0' })
+    expect(describeReceived({ id: 'co_x', amountUsdc: '430.00' } as never)).toBe('nothing yet')
+    // A pay link is not an order.
+    expect(describeReceived({ id: 'pl_1', amount: '5.00', currency: 'USD' } as never)).toBe('nothing yet')
+    expect(paidInShares({ id: 'co_x', paidWith: 'stock' } as never)).toBe(false)
+    expect(sharesReceived({ id: 'co_x', paidWith: 'stock', received: sampleSharesPaidEvent().data.received } as never)).toEqual([])
+    for (const paidAt of ['', null, 0, true]) expect(usdcReceived({ id: 'co_x', amountUsdc: '430.00', paidAt } as never)).toEqual({ amount: '0.00', amountAtomic: '0' })
+    // A real paid event's data has no status and does say when: it still reads as paid, alone or inside its event.
+    const usdc = samplePaidEvent()
+    expect(Object.keys(usdc.data)).not.toContain('status')
+    expect(typeof usdc.data.paidAt).toBe('string')
+    expect(usdcReceived(usdc.data)).toEqual({ amount: '430.00', amountAtomic: '430000000' })
+    expect(usdcReceived(usdc)).toEqual({ amount: '430.00', amountAtomic: '430000000' })
+    const shares = sampleSharesPaidEvent()
+    expect(paidInShares(shares.data)).toBe(true)
+    expect(sharesReceived(shares.data)).toHaveLength(2)
+    expect(describeReceived(shares.data)).toBe('1.2034 AAPL + 0.5 SPY (worth $430.00)')
   })
 
   it('an older server: no paidWith and no received means it was paid its price in USDC', () => {
@@ -611,5 +634,34 @@ describe('reading what arrived', () => {
     // Cents are summed as whole cents: three holdings worth 0.1 + 0.2 + 0.7 are 1.00, not 0.9999999999999999.
     const cents = [0.1, 0.2, 0.7].map((valueUsd) => ({ ...aapl!, valueUsd }))
     expect(sharesValueUsd({ ...sharesEvent.data, received: cents })).toBe('1.00')
+  })
+})
+
+describe('the printed handlers skip a sample', () => {
+  const GUARD = /if \(order\.id\.startsWith\('co_sample'\)\) return/
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+  const example = readFileSync(new URL('../examples/checkout-stocks/server.mjs', import.meta.url), 'utf8')
+
+  it('the README handler returns on a sample id before it records or fulfils', () => {
+    const handler = readme.slice(readme.indexOf('// app/api/pantessa/webhook/route.ts'), readme.indexOf('#### Test your handler'))
+    expect(handler).toMatch(GUARD)
+    expect(handler.search(GUARD)).toBeLessThan(handler.indexOf('await recordArrival(event)'))
+    expect(handler.search(GUARD)).toBeLessThan(handler.indexOf('await fulfil('))
+  })
+
+  it('the example store returns on a sample id before it books anything', () => {
+    const webhook = example.slice(example.indexOf('async function webhook('), example.indexOf('const readBody'))
+    expect(webhook).toMatch(GUARD)
+    expect(webhook.search(GUARD)).toBeLessThan(webhook.indexOf('books.push('))
+    expect(webhook.search(GUARD)).toBeLessThan(webhook.indexOf('handled.add('))
+  })
+
+  it('the guard matches every sample the package makes, and no real order id', () => {
+    for (const event of [samplePaidEvent(), sampleSharesPaidEvent(), samplePaidEvent({ id: 'anything' }), sampleSharesPaidEvent({ id: 'co_7k2m9q4x8w1r5t3y6u0p2s4d' })]) expect(event.data.id.startsWith('co_sample')).toBe(true)
+    expect('co_7k2m9q4x8w1r5t3y6u0p2s4d'.startsWith('co_sample')).toBe(false)
+  })
+
+  it('no page of the package offers livemode as the test for "nothing was paid"', () => {
+    for (const text of [readme, readFileSync(new URL('../examples/checkout-stocks/README.md', import.meta.url), 'utf8')]) expect(text).not.toMatch(/should not ship anything for an event whose `livemode`|never ship anything for `livemode/)
   })
 })

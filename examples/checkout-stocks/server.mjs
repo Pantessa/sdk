@@ -48,10 +48,12 @@ async function makeOrder() {
 async function webhook(rawBody, signature) {
   const event = await verifyWebhook(rawBody, signature, PANTESSA_WEBHOOK_SECRET) // throws CheckoutError('signature')
   if (!isPaidEvent(event)) return // a test event, or a type added later: verified, and not a payment
+  const order = event.data
+  // A sample event is not a payment: its order id starts co_sample. Answer 200; ship nothing, record nothing.
+  if (order.id.startsWith('co_sample')) return void console.log(`SAMPLE ${order.id} (${order.reference}): ${describeReceived(event)}. Not a payment: nothing shipped, nothing booked.`)
   if (handled.has(event.id)) return
   handled.add(event.id)
 
-  const order = event.data
   if (paidInShares(event)) {
     // Shares arrived at the payout address on Robinhood Chain. No USDC moved: order.amountUsdc is only the price.
     for (const share of sharesReceived(event)) {

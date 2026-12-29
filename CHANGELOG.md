@@ -24,6 +24,10 @@
     throw (a handler that throws is delivered again, which would hold up a
     paid order). Anything not paid, `funding: true` included, reads as
     nothing.
+  - Those helpers read a payment only from a paid order, a paid event, or a
+    paid event's `data`, which carries the order's `id` and a `paidAt`. An
+    object with an `id` and no `status` that does not say when it was paid (a
+    store's own row, a pay link) reads as nothing, never as money.
   - `sharesReceived` returns `CheckoutShareReceived` entries: `priceUsd`,
     `priceAsOf` (an ISO time) and `valueUsd` are required, not optional. An
     entry without them is dropped, not returned half-read.
