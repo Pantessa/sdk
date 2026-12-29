@@ -398,6 +398,164 @@ Express: `app.post('/pantessa/webhook', express.raw({ type: 'application/json' }
 before `express.json()`. Every other verified event (a test event, a new type) is answered 200 and never reaches `onPaid`. A webhook is retried with the same `event.id`: handle each id once. On your thank-you page,
 `checkout.orders.retrieve(id)` is the truth, never the redirect alone. Full guide: [pantessa.com/checkout/install.md](https://www.pantessa.com/checkout/install.md).
 
+### Paid in tokenized stocks
+
+A buyer who holds tokenized stocks on Robinhood Chain can pay an order in one
+of two ways. They are different in your records, so keep them apart. (The
+helpers below need `pantessa` 1.4.0 or later.)
+
+| | Sold for USDC in the buyer's own wallet | Shares as they are |
+|---|---|---|
+| Who switches it on | Nobody in your store. The server offers it or it does not. | Your store opts in: "Accept stock tokens as they are" on [pantessa.com/dashboard/checkout](https://www.pantessa.com/dashboard/checkout). |
+| What the buyer does | Sells just enough of a holding for USDC, in their own wallet, then pays as usual. | Sends the shares themselves: one holding, or up to four together in one transaction. Nothing is sold. |
+| What you receive | USDC on Base, at your payout address. | The shares, at the same payout address, on Robinhood Chain. No USDC. |
+| `paidWith` | `usdc` | `stock` |
+| `received` | One USDC entry. | One entry per holding, each with `priceUsd`, `priceAsOf` and `valueUsd`. |
+
+Pantessa never holds the money or the shares: they go from the buyer's wallet
+to your payout address.
+
+Three rules cover it:
+
+1. **Fulfil the same way.** Paid is paid: `status: 'paid'` on the order, or
+   the `checkout.order.paid` event. Ship the goods either way.
+2. **`funding: true` is not paid.** It means the buyer is selling holdings for
+   USDC in their own wallet. The status stays `open`, and the order may still
+   never be paid. Keep holding stock for it; do not ship.
+3. **Record what arrived, not the price.** `amountUsdc` is the order's price in
+   dollars on every order. When shares arrived, no USDC moved. Read `received`
+   with the helpers below, and do sums on `amountAtomic` (a string of digits)
+   with `BigInt`, never on floats.
+
+#### Ask your store what it takes
+
+Your site knows its own button; only the server knows what your store takes.
+Ask, and say only what is true:
+
+```ts
+const store = await checkout.store.retrieve()
+// { name: 'Sunset Deck', paused: false, livemode: true, stocks: { offered: true, shares: false } }
+
+const label = store.stocks.shares
+  ? 'Pay with USDC or tokenized stocks (we receive the shares)'
+  : store.stocks.offered
+    ? 'Pay with USDC or tokenized stocks'
+    : 'Pay with USDC'
+```
+
+- `stocks.offered`: this server lets a buyer pay from tokenized stocks at all.
+  The buyer sells for USDC in their own wallet; you receive USDC.
+- `stocks.shares`: your store receives shares as they are (it opted in, and the
+  server offers it).
+
+`store.retrieve()` needs a server that has this read. One that does not
+answers 404, and the call throws `CheckoutError` with `code: 'not_found'`.
+Then nothing is known: say nothing about stocks. The answer never holds your
+payout address, a key or a secret.
+
+#### A handler that branches on `paidInShares`
+
+```ts
+import { describeReceived, nextWebhookHandler, paidInShares, sharesReceived, usdcReceived } from 'pantessa/checkout'
+
+export const POST = nextWebhookHandler({
+  secret: process.env.PANTESSA_WEBHOOK_SECRET,
+  onPaid: async (event) => {
+    const order = event.data
+    if (await alreadyHandled(event.id)) return // a delivery is retried with the same id
+
+    if (paidInShares(event)) {
+      // Shares arrived at your payout address on Robinhood Chain. No USDC moved.
+      for (const share of sharesReceived(event)) {
+        await books.addShares({
+          order: order.id,
+          symbol: share.symbol,
+          token: share.token, // the token contract
+          amountAtomic: share.amountAtomic, // digits; divide by 10 ** share.decimals
+          decimals: share.decimals,
+          priceUsd: share.priceUsd, // the price the server read when it priced the payment
+          priceAsOf: share.priceAsOf,
+          valueUsd: share.valueUsd, // what they were worth at that price; it moves with the market afterwards
+          txHash: share.txHash,
+        })
+      }
+    } else {
+      // USDC arrived: the buyer paid USDC, or sold something for USDC first.
+      await books.addUsdc({ order: order.id, amountAtomic: usdcReceived(event).amountAtomic, txHash: order.txHash })
+    }
+
+    await fulfil(order.reference) // the same either way
+    console.log(`order ${order.id} paid: ${describeReceived(event)}`)
+    // "… paid: 430.00 USDC"  or  "… paid: 1.2034 AAPL + 0.5 SPY (worth $430.00)"
+  },
+})
+```
+
+The same helpers read an order from `checkout.orders.retrieve(id)`:
+`describeReceived(order)` says `'nothing yet'` until it is paid, an order with
+`funding: true` included.
+
+What each helper does with input it did not expect, so you do not have to
+guess. None of them throws: a handler that throws is delivered again, and that
+would hold up an order that is paid.
+
+- `paidInShares(x)` is true only when `paidWith` is `stock` on a paid order.
+  A server too old to send `paidWith` is only ever paid in USDC: false.
+- `sharesReceived(x)` returns only whole entries, with `priceUsd`, `priceAsOf`
+  and `valueUsd` present and typed. An entry without them is dropped, not
+  returned half-read. To be sure none was dropped, compare its length with
+  `event.data.received.length`.
+- `usdcReceived(x)` is `{ amount: '0.00', amountAtomic: '0' }` for an order
+  paid in shares or not paid. Book this, never `amountUsdc`.
+- `describeReceived(x)` is one line for a log or an email. Never parse it and
+  never do sums on it. It is plain text: escape it before it goes into a page.
+- `sharesValueUsd(x)` is what the shares were worth when the server priced
+  them, as a decimal string. It is a record of that moment, not of now.
+
+#### Test your handler
+
+`samplePaidEvent()` and `sampleSharesPaidEvent()` return an event with the
+keys a real one has. Sign one with your test secret and post it at your own
+handler:
+
+```ts
+import { expect, it } from 'vitest'
+import { samplePaidEvent, sampleSharesPaidEvent, signWebhookPayload } from 'pantessa/checkout'
+import { POST } from './route'
+
+const deliver = async (event: unknown) => {
+  const body = JSON.stringify(event)
+  const signature = await signWebhookPayload(body, process.env.PANTESSA_WEBHOOK_SECRET!, Math.floor(Date.now() / 1000))
+  return POST(new Request('https://shop.example/api/pantessa/webhook', { method: 'POST', body, headers: { 'x-pantessa-signature': signature } }))
+}
+
+it('books shares, and no USDC, for an order paid in shares', async () => {
+  const res = await deliver(sampleSharesPaidEvent({ reference: 'booking-481' }))
+  expect(res.status).toBe(200)
+  expect(await books.sharesFor('booking-481')).toHaveLength(2) // two holdings
+  expect(await books.usdcFor('booking-481')).toBe(0n) // the price was 430.00; no USDC arrived
+})
+
+it('books USDC for an order paid in USDC', async () => {
+  await deliver(samplePaidEvent({ reference: 'booking-482', amountUsdc: '120.00' }))
+  expect(await books.usdcFor('booking-482')).toBe(120_000_000n)
+})
+```
+
+A sample is for your own tests of your own handler. It is not a payment and
+nothing moved: its id starts `co_sample`, its `livemode` is always false, its
+transaction hash is zeros, and the share tokens and prices in it are made up.
+`orders.retrieve` does not know it. If your handler must not act on test
+orders, check `event.data.livemode`. The samples test your code; they do not
+show a buyer paying. A runnable store that does all of the above in one file
+is in [`examples/checkout-stocks`](https://github.com/Pantessa/sdk/tree/main/examples/checkout-stocks).
+
+What is not here: Pantessa does not sell shares for your store. A store that
+wants USDC only does not opt in, and a buyer who holds tokenized stocks sells
+them for USDC in their own wallet. Giving up shares to pay can be a taxable
+event for the buyer, and a store should ask its own accountant how to record
+shares it receives.
+
 ---
 
 ## Drive a job with your own signer
@@ -648,9 +806,17 @@ with an explicit `targetOrigin` (never `'*'`).
 ### `pantessa/checkout`
 
 - `createCheckout({ apiKey, baseUrl?, fetch? })` — `orders.create(input)` (`amount`, `currency`, `successUrl`, optional `cancelUrl`, `reference`, `metadata`, `description`, `expiresInSeconds`) → `{ id, url, amountUsdc, expiresAt, status, livemode }`; `orders.retrieve(id)`; `orders.list({ status?, since?, limit? })`.
+- `checkout.store.retrieve()` → `CheckoutStore`: `{ name, paused, livemode, stocks: { offered, shares } }`. Your store as the server knows it, so a site can label its own button truthfully. Needs a server that has the read; otherwise it throws `CheckoutError` with code `not_found`. Only a literal `true` from the server reads as true.
 - `verifyWebhook(rawBody, signatureHeader, secret, { toleranceSeconds? })` — verifies `X-Pantessa-Signature` against the raw body and returns the event (`CheckoutEvent`); throws `CheckoutError('signature')`. An event type it does not know is returned, not refused. `isPaidEvent(event)` narrows to `checkout.order.paid`.
 - `nextWebhookHandler({ secret, onPaid, onEvent? })` / `expressWebhookHandler({ secret, onPaid, onEvent? })` — route handlers that read the raw body and verify. `onPaid` runs for `checkout.order.paid` only, with the narrowed event. `onEvent` is the optional catch-all: with `onPaid` it gets every other verified type; alone it gets every verified type, paid included. One of the two is required. 400 unverified (nothing runs), 500 when a callback throws so the delivery is retried, 200 otherwise.
 - `signWebhookPayload(rawBody, secret, timestamp)` — the same signature, for your own tests.
+- Reading what arrived. Each takes an order, a verified event or a paid event's `data` (`CheckoutPaidSource`), is pure, and never throws; anything not paid reads as nothing.
+  - `paidInShares(x)` → `boolean`: true when the order was paid in shares as they are (`paidWith` is `stock`). No USDC moved.
+  - `sharesReceived(x)` → `CheckoutShareReceived[]`: one entry per holding (`symbol`, `token`, `decimals`, `amountAtomic`, `amount`, `chain`, `chainId`, `txHash`, and `priceUsd`, `priceAsOf`, `valueUsd` always present). `[]` unless paid in shares. An entry without a price is dropped.
+  - `sharesValueUsd(x)` → `string`: what those shares were worth when the server priced them (`'430.00'`); `'0.00'` when none arrived.
+  - `usdcReceived(x)` → `CheckoutUsdcReceived`: `{ amount: '430.00', amountAtomic: '430000000' }`; zeros when no USDC arrived (paid in shares, or not paid). Book this, not `amountUsdc`.
+  - `describeReceived(x)` → `string`: `'430.00 USDC'`, `'1.2034 AAPL + 0.5 SPY (worth $430.00)'`, or `'nothing yet'`. For a log line or an email, never for sums.
+- `samplePaidEvent(overrides?)` / `sampleSharesPaidEvent(overrides?)` → `CheckoutPaidEvent`: a USDC-paid event and a share-paid one (two holdings), for your own tests of your own handler. `overrides` replace fields of `data`. Never a payment: the id starts `co_sample` and `livemode` is false whatever you pass.
 - `CheckoutError` (`code`: `network` / `auth` / `invalid` / `not_found` / `rate_limited` / `unavailable` / `server` / `signature`), `CHECKOUT_PAID_EVENT`, `CHECKOUT_DEFAULT_BASE_URL`.
 
 ### Helpers

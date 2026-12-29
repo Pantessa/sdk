@@ -2,7 +2,46 @@
 
 ## 1.4.0
 
-- `pantessa/checkout`: helpers for an order paid in tokenized stocks (in progress on this branch).
+- **`pantessa/checkout`: an order paid in tokenized stocks is as easy to
+  handle correctly as one paid in USDC.** A buyer who holds tokenized stocks
+  on Robinhood Chain pays in one of two ways: sold for USDC in the buyer's own
+  wallet (you receive USDC, `paidWith` is `usdc`), or, for a store that opted
+  in, shares as they are (`paidWith` is `stock`, no USDC moved, `received`
+  lists the shares). Fulfilling is the same. Recording is not, and the
+  classic mistake is booking `amountUsdc`, which is the order's price, as USDC
+  received. New, all additive:
+  - `checkout.store.retrieve()` returns `CheckoutStore`: `{ name, paused,
+    livemode, stocks: { offered, shares } }`, so a site can label its own
+    button truthfully. It needs a server that has the read: one that does not
+    answers 404 and the call throws `CheckoutError` with code `not_found`.
+    Only a literal `true` from the server reads as true.
+  - `paidInShares(x)`, `sharesReceived(x)`, `sharesValueUsd(x)`,
+    `usdcReceived(x)` and `describeReceived(x)` read what arrived from an
+    order, a verified event or a paid event's `data`. They are pure and never
+    throw (a handler that throws is delivered again, which would hold up a
+    paid order). Anything not paid, `funding: true` included, reads as
+    nothing.
+  - `sharesReceived` returns `CheckoutShareReceived` entries: `priceUsd`,
+    `priceAsOf` (an ISO time) and `valueUsd` are required, not optional. An
+    entry without them is dropped, not returned half-read.
+  - `usdcReceived` returns `{ amount, amountAtomic }` as strings, zeros for an
+    order paid in shares. A paid order from a server too old to send
+    `received` reads its price, because such a server is only ever paid in
+    USDC.
+  - `describeReceived` gives one line for a log or an email (`'430.00 USDC'`,
+    `'1.2034 AAPL + 0.5 SPY (worth $430.00)'`). Never for sums.
+  - `samplePaidEvent(overrides?)` and `sampleSharesPaidEvent(overrides?)`
+    return a `checkout.order.paid` event with the keys a real one has, for
+    your own tests of your own handler with `signWebhookPayload`. They are
+    never a payment: the id starts `co_sample`, `livemode` is always false and
+    the transaction hash is zeros.
+- **Types:** `CheckoutStore`, `CheckoutShareReceived`, `CheckoutUsdcReceived`,
+  `CheckoutPaidSource`. The `Checkout` interface gains `store`; a hand-written
+  mock typed as `Checkout` needs that member added. Nothing else changes for
+  existing code.
+- **README:** a section, "Paid in tokenized stocks". A runnable example store
+  is in `examples/checkout-stocks` in the repository (not in the npm
+  package).
 
 ## 1.3.0
 
