@@ -41,14 +41,15 @@
     return a `checkout.order.paid` event with the keys a real one has, for
     your own tests of your own handler with `signWebhookPayload`. They are
     never a payment: the id starts `co_sample`, `livemode` is always false and
-    the transaction hash is zeros.
+    the transaction hash is zeros that end `fa4e`.
 - **Types:** `CheckoutStore`, `CheckoutShareReceived`, `CheckoutUsdcReceived`,
   `CheckoutPaidSource`. The `Checkout` interface gains `store`; a hand-written
   mock typed as `Checkout` needs that member added. Nothing else changes for
   existing code.
 - **README:** a section, "Paid in tokenized stocks". A runnable example store
   is in `examples/checkout-stocks` in the repository (not in the npm
-  package).
+  package). The quickstart's webhook handler skips a sample by its id, like
+  every other handler printed there.
 
 ## 1.3.0
 

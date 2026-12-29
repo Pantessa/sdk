@@ -390,7 +390,11 @@ const order = await checkout.orders.create({ amount: '120.00', currency: 'EUR', 
 // app/api/pantessa/webhook/route.ts: reads the RAW body, verifies, and calls onPaid for a paid order ONLY
 export const POST = nextWebhookHandler({
   secret: process.env.PANTESSA_WEBHOOK_SECRET,
-  onPaid: async (event) => fulfil(event.id, event.data.reference),
+  onPaid: async (event) => {
+    // A sample event is not a payment: its order id starts co_sample. Answer 200; ship nothing, record nothing.
+    if (event.data.id.startsWith('co_sample')) return
+    await fulfil(event.id, event.data.reference)
+  },
 })
 ```
 
