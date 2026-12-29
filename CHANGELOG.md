@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0
+
+- `pantessa/checkout`: helpers for an order paid in tokenized stocks (in progress on this branch).
+
 ## 1.3.0
 
 - **BEHAVIOUR CHANGE in `verifyWebhook`: verified no longer means paid.** An
