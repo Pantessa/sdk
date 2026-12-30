@@ -642,8 +642,17 @@ describe('the printed handlers skip a sample', () => {
   const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
   const example = readFileSync(new URL('../examples/checkout-stocks/server.mjs', import.meta.url), 'utf8')
 
+  it('the README quickstart handler returns on a sample id before it fulfils', () => {
+    const quick = readme.slice(readme.indexOf('// app/api/pantessa/webhook/route.ts'), readme.indexOf('### Paid in tokenized stocks'))
+    const guard = /if \(event\.data\.id\.startsWith\('co_sample'\)\) return/
+    expect(quick).toMatch(guard)
+    expect(quick.search(guard)).toBeLessThan(quick.indexOf('await fulfil('))
+    expect(quick).not.toMatch(/onPaid: async \(event\) => fulfil\(/)
+  })
+
   it('the README handler returns on a sample id before it records or fulfils', () => {
-    const handler = readme.slice(readme.indexOf('// app/api/pantessa/webhook/route.ts'), readme.indexOf('#### Test your handler'))
+    const handler = readme.slice(readme.indexOf('#### A handler that branches on `paidInShares`'), readme.indexOf('#### Test your handler'))
+    expect(handler.length).toBeGreaterThan(400)
     expect(handler).toMatch(GUARD)
     expect(handler.search(GUARD)).toBeLessThan(handler.indexOf('await recordArrival(event)'))
     expect(handler.search(GUARD)).toBeLessThan(handler.indexOf('await fulfil('))
