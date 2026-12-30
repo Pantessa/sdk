@@ -650,6 +650,19 @@ describe('the printed handlers skip a sample', () => {
     expect(quick).not.toMatch(/onPaid: async \(event\) => fulfil\(/)
   })
 
+  it('every handler printed in the source comments skips a sample before it fulfils', () => {
+    const source = readFileSync(new URL('./checkout.ts', import.meta.url), 'utf8')
+    const acts = source.split('\n').filter((line) => /^\s*\* .*\bfulfil(Once)?\(/.test(line))
+    expect(acts.length).toBe(3)
+    const lines = source.split('\n')
+    for (const act of acts) {
+      const at = lines.indexOf(act)
+      const before = lines.slice(at - 2, at + 1).join('\n')
+      expect(before).toMatch(/startsWith\('co_sample'\)/)
+    }
+    expect(source).not.toMatch(/onPaid: async \(event\) => fulfil/)
+  })
+
   it('the README handler returns on a sample id before it records or fulfils', () => {
     const handler = readme.slice(readme.indexOf('#### A handler that branches on `paidInShares`'), readme.indexOf('#### Test your handler'))
     expect(handler.length).toBeGreaterThan(400)

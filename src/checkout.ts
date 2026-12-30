@@ -18,7 +18,8 @@
  * })
  * // redirect the buyer to order.url, then in your webhook route:
  * const event = await verifyWebhook(rawBody, req.headers.get('x-pantessa-signature'), process.env.PANTESSA_WEBHOOK_SECRET!)
- * if (isPaidEvent(event)) fulfil(event.data.reference)
+ * // A sample event is not a payment: its order id starts co_sample. Answer 200; ship nothing, record nothing.
+ * if (isPaidEvent(event) && !event.data.id.startsWith('co_sample')) fulfil(event.data.reference)
  * ```
  *
  * Or let a helper read the raw body and verify for you, and call `onPaid` for a
@@ -676,7 +677,11 @@ const answer = (status: number, body: Record<string, unknown>) => new Response(J
  * import { nextWebhookHandler } from 'pantessa/checkout'
  * export const POST = nextWebhookHandler({
  *   secret: process.env.PANTESSA_WEBHOOK_SECRET,
- *   onPaid: async (event) => fulfilOnce(event.id, event.data.reference),
+ *   onPaid: async (event) => {
+ *     // A sample event is not a payment: its order id starts co_sample. Answer 200; ship nothing, record nothing.
+ *     if (event.data.id.startsWith('co_sample')) return
+ *     await fulfilOnce(event.id, event.data.reference)
+ *   },
  * })
  * ```
  *
@@ -751,7 +756,11 @@ function rawBodyOf(req: NodeWebhookRequest): Promise<string | null> {
  * const app = express()
  * app.post('/pantessa/webhook', express.raw({ type: 'application/json' }), expressWebhookHandler({
  *   secret: process.env.PANTESSA_WEBHOOK_SECRET,
- *   onPaid: async (event) => fulfilOnce(event.id, event.data.reference), // checkout.order.paid only
+ *   onPaid: async (event) => { // checkout.order.paid only
+ *     // A sample event is not a payment: its order id starts co_sample. Answer 200; ship nothing, record nothing.
+ *     if (event.data.id.startsWith('co_sample')) return
+ *     await fulfilOnce(event.id, event.data.reference)
+ *   },
  * }))
  * app.use(express.json()) // the rest of your app, after the webhook route
  * ```

@@ -50,6 +50,9 @@
   is in `examples/checkout-stocks` in the repository (not in the npm
   package). The quickstart's webhook handler skips a sample by its id, like
   every other handler printed there.
+- **Doc comments:** the three handler examples in the comments of
+  `pantessa/checkout` (what an editor shows on hover) skip a sample by its id
+  too. Comments only: no code changed.
 
 ## 1.3.0
 
